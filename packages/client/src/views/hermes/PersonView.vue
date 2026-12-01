@@ -758,21 +758,25 @@ onBeforeUnmount(() => { stopPersonUpdates(); disposed = true; personDeployment?.
     </PageHeader>
     <NAlert v-if="error" class="person-alert" type="error" closable @close="error = ''">{{ error }}</NAlert>
     <template v-if="data">
-      <NewChatPage v-if="isNewConversation" :title="t('person.newConversation')" :subtitle="t('person.welcome')">
+      <NewChatPage v-if="isNewConversation">
         <template #cards>
-          <PersonBotPicker :value="newConversationBot" :disabled="draftLocked" @update:value="selectDraftBot" />
-        </template>
-        <div class="person-new-name">
-          <div class="person-new-name-input">
-            <NInput v-model:value="newConversationName" :maxlength="100" :disabled="draftLocked" :placeholder="t('person.botNamePlaceholder')" :status="duplicateBotName ? 'error' : undefined"
-              :input-props="{ id: 'person-conversation-name', 'aria-label': t('person.botName'), 'aria-invalid': duplicateBotName, 'aria-describedby': duplicateBotName ? 'person-bot-name-error' : undefined }" />
-            <NTooltip trigger="hover">
-              <template #trigger><NButton quaternary circle :disabled="draftLocked" :aria-label="t('chat.workspace')" :aria-expanded="showWorkspace" @click="openWorkspace"><FolderIcon /></NButton></template>
-              {{ t('chat.workspace') }}
-            </NTooltip>
+          <div class="person-bot-card">
+            <PersonBotPicker :value="newConversationBot" :disabled="draftLocked" @update:value="selectDraftBot" />
+            <div class="person-bot-card-divider" />
+            <div class="person-new-name">
+              <label for="person-conversation-name">{{ t('person.botName') }}</label>
+              <div class="person-new-name-input">
+                <NInput v-model:value="newConversationName" :maxlength="100" :disabled="draftLocked" :placeholder="t('person.botNamePlaceholder')" :status="duplicateBotName ? 'error' : undefined"
+                  :input-props="{ id: 'person-conversation-name', 'aria-label': t('person.botName'), 'aria-invalid': duplicateBotName, 'aria-describedby': duplicateBotName ? 'person-bot-name-error' : undefined }" />
+                <NTooltip trigger="hover">
+                  <template #trigger><NButton quaternary circle :disabled="draftLocked" :aria-label="t('chat.workspace')" :aria-expanded="showWorkspace" @click="openWorkspace"><FolderIcon /></NButton></template>
+                  {{ t('chat.workspace') }}
+                </NTooltip>
+              </div>
+              <span v-if="duplicateBotName" id="person-bot-name-error" class="person-name-error" role="alert">{{ t('person.botNameExists') }}</span>
+            </div>
           </div>
-          <span v-if="duplicateBotName" id="person-bot-name-error" class="person-name-error" role="alert">{{ t('person.botNameExists') }}</span>
-        </div>
+        </template>
         <ChatInput draft hide-settings managed-reasoning-effort :persist-draft="false" :draft-config="draftConfig"
           :send-disabled="!newConversationName.trim() || !currentModel || creating || settingsWrites > 0" :submit="createDraftConversation"
           :model-label="modelLabel" :model-disabled="draftLocked" :model-expanded="showModelPicker"
@@ -879,7 +883,29 @@ onBeforeUnmount(() => { stopPersonUpdates(); disposed = true; personDeployment?.
 <style scoped lang="scss">
 @use '@/styles/variables' as *;
 .person-layout { display: flex; width: 100%; height: 100%; min-width: 0; min-height: 0; position: relative; }
-.person-new-name { display: flex; flex-direction: column; gap: 8px; margin-bottom: 12px; font-size: 12px; color: $text-secondary; }
+.person-bot-card { width: min(560px, calc(100% - 32px)); margin: 0 auto; overflow: hidden; border-radius: var(--radius-component, 12px); background: var(--card-container-bg, var(--bg-main-surface)); box-shadow: 0 0 0 1px $border-color; }
+.person-bot-card :deep(.person-bot-picker) { padding: 12px 14px 8px; }
+@media (min-width: 768px) {
+  /* iPad 竖屏起：角色条换行铺满，不再横滑，避免大屏只露半边 */
+  .person-bot-card { width: min(660px, calc(100% - 48px)); }
+  .person-bot-card :deep(.person-bot-picker) { padding: 16px 18px 10px; }
+  .person-bot-card :deep(.person-bot-viewport) { flex-wrap: wrap; justify-content: center; gap: 14px 12px; overflow-x: visible; }
+  .person-new-name { padding: 14px 18px 18px; }
+}
+@media (min-width: 768px) {
+  /* 输入区跟卡片同宽，避免大屏上两段宽度不一致 */
+  .person-layout :deep(.new-chat-compose) { width: min(660px, calc(100% - 48px)); }
+}
+@media (min-width: 1024px) {
+  .person-layout :deep(.new-chat-compose) { width: min(760px, calc(100% - 64px)); }
+  /* iPad Pro 横屏 / Mac：卡片更宽，头像放大一档 */
+  .person-bot-card { width: min(760px, calc(100% - 64px)); }
+  .person-bot-card :deep(.person-bot-option img) { width: 64px; height: 64px; border-radius: 20px; }
+  .person-bot-card :deep(.person-bot-name) { font-size: 12px; max-width: 72px; }
+}
+.person-bot-card-divider { height: 1px; margin: 0 14px; background: $border-color; }
+.person-new-name { display: flex; flex-direction: column; gap: 6px; padding: 12px 14px 14px; font-size: 11px; color: $text-secondary; }
+.person-new-name > label { margin-inline-start: 2px; }
 .person-name-error { color: $error; }
 .person-new-name-input { display: flex; align-items: center; gap: 8px; }
 .person-new-name-input :deep(.n-input) { flex: 1; min-width: 0; }

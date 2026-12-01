@@ -1,10 +1,10 @@
 <script setup lang="ts">
-defineProps<{ title: string; subtitle: string }>()
+defineProps<{ title?: string; subtitle?: string }>()
 </script>
 
 <template>
   <section class="new-chat-page" :aria-label="title">
-    <div class="new-chat-intro"><h1>{{ title }}</h1><p>{{ subtitle }}</p></div>
+    <div v-if="title" class="new-chat-intro"><h1>{{ title }}</h1><p v-if="subtitle">{{ subtitle }}</p></div>
     <slot name="cards" />
     <div class="new-chat-compose"><slot /></div>
   </section>
