@@ -150,7 +150,8 @@ export function personTools(userId: number, role: PersonRole, taskId?: string, s
         name: { type: 'string', description: 'Project or directory name as the user wrote it' },
         roots: { type: 'array', items: { type: 'string' }, description: 'Optional absolute directories to search instead of the default ones' },
       }, ['name'], async args => {
-        const current = personSettings(userId)
+        // 工作区按助理会话存 (任务从这里读), 不是账号级; agents 才是账号共享
+        const current = personSettings(userId, sessionId)
         const roots = Array.isArray(args.roots) && args.roots.length
           ? args.roots.map(root => requireExistingWorkspaceDirectory(String(root)))
           : await defaultWorkspaceSearchRoots()
@@ -160,13 +161,14 @@ export function personTools(userId: number, role: PersonRole, taskId?: string, s
         path: { type: 'string', description: 'Absolute directory path, ideally an exact candidate from bot_workspace_find' },
         expected_revision: { type: 'integer', description: 'Revision returned by bot_workspace_find; omit to use the current one' },
       }, ['path'], async args => {
-        const current = personSettings(userId)
+        const current = personSettings(userId, sessionId)
         if (args.expected_revision != null && Number(args.expected_revision) !== current.revision) throw personError('Settings changed; call bot_workspace_find again', 409)
         let target = normalizeDirectoryTarget(personText(args.path, 'path', 4000).trim())
         if (!target || !isAbsolute(target)) throw personError('Workspace must be an absolute path')
         target = requireExistingWorkspaceDirectory(target)
-        savePersonSettings(userId, { ...current.settings, workspace: target }, current.revision)
-        return { applied: true, workspace: target, revision: personSettings(userId).revision }
+        // 与设置页同一路径: 写会话行 + sessions.workspace; 没传 sessionId 时工作区不会生效
+        const saved = savePersonSettings(userId, { ...current.settings, workspace: target }, current.revision, target, sessionId)
+        return { applied: true, workspace: saved.settings.workspace, revision: saved.revision }
       }),
     ] : []),
     ...taskTools.filter(tool => tool.name !== 'bot_tasks_query'),

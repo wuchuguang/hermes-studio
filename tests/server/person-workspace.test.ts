@@ -268,3 +268,17 @@ it('keeps pinned Person conversations ahead of recent unpinned conversations', a
   expect(setSessionPinned(older.id, false)).toBe(true)
   expect(personConversations(1).sessions.map(session => session.id)).toEqual([newer.id, older.id])
 })
+
+it('bot_workspace_set binds the session workspace that tasks read, not only the account default', async () => {
+  const bot = await create()
+  const target = realpathSync(mkdtempSync(join(root, 'bound-project-')))
+  const { personTools } = await import('../../packages/server/src/modules/studio/services/person/tools')
+  const set = personTools(1, 'main', undefined, bot.id).find(tool => tool.name === 'bot_workspace_set')!
+  const result = await set.execute({ path: target, expected_revision: store.personSettings(1, bot.id).revision }) as { applied: boolean; workspace: string }
+  expect(result).toMatchObject({ applied: true, workspace: target })
+  expect(local(bot.id).workspace).toBe(target)
+  expect(store.personSettings(1, bot.id).settings.workspace).toBe(target)
+  expect(db.prepare('SELECT workspace FROM sessions WHERE id=?').get(bot.id)!.workspace).toBe(target)
+  // The account-level default is untouched: another Bot keeps its own binding.
+  expect(store.personSettings(1).settings.workspace).not.toBe(target)
+})
