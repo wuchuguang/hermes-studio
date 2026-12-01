@@ -4,6 +4,8 @@ import { resolve, relative, isAbsolute } from 'node:path'
 import type { PersonRole } from '../../contracts/person'
 import { personError, personRevision, personText } from '../../contracts/person'
 import { randomUUID } from 'node:crypto'
+import { normalizeDirectoryTarget, requireExistingWorkspaceDirectory } from '../workspace/directory'
+import { defaultWorkspaceSearchRoots, findWorkspaceCandidates } from './workspace-search'
 import { personExecutionAgents, validatePersonAgents } from './agents'
 import { personProfiles } from './catalog'
 import type { PersonAgentPreset } from '../../contracts/person'
@@ -143,6 +145,30 @@ export function personTools(userId: number, role: PersonRole, taskId?: string, s
       return { applied: true, agent_id: agentId, revision: personSettings(userId).revision,
         agents: validated.map(agent => ({ id: agent.id, name: agent.name, profile: agent.selection.profile, model: agent.selection.model })) }
     }),
+    ...(role === 'main' ? [
+      personTool('bot_workspace_find', 'Locate a project directory on this machine by name. Use when the user names a project and this Bot\'s workspace is not that project. Searches common code roots (or the given absolute roots) up to depth 3 and returns candidates (path, exact match, project markers) plus the settings revision for bot_workspace_set.', {
+        name: { type: 'string', description: 'Project or directory name as the user wrote it' },
+        roots: { type: 'array', items: { type: 'string' }, description: 'Optional absolute directories to search instead of the default ones' },
+      }, ['name'], async args => {
+        const current = personSettings(userId)
+        const roots = Array.isArray(args.roots) && args.roots.length
+          ? args.roots.map(root => requireExistingWorkspaceDirectory(String(root)))
+          : await defaultWorkspaceSearchRoots()
+        return { current: current.settings.workspace, revision: current.revision, roots, candidates: await findWorkspaceCandidates(personText(args.name, 'name', 100), roots) }
+      }),
+      personTool('bot_workspace_set', 'Bind this Bot\'s workspace to an existing absolute project directory. Worker Agents read and write files only inside it, so bind it before creating tasks for a project the user named. Reversible; tell the user which directory you bound.', {
+        path: { type: 'string', description: 'Absolute directory path, ideally an exact candidate from bot_workspace_find' },
+        expected_revision: { type: 'integer', description: 'Revision returned by bot_workspace_find; omit to use the current one' },
+      }, ['path'], async args => {
+        const current = personSettings(userId)
+        if (args.expected_revision != null && Number(args.expected_revision) !== current.revision) throw personError('Settings changed; call bot_workspace_find again', 409)
+        let target = normalizeDirectoryTarget(personText(args.path, 'path', 4000).trim())
+        if (!target || !isAbsolute(target)) throw personError('Workspace must be an absolute path')
+        target = requireExistingWorkspaceDirectory(target)
+        savePersonSettings(userId, { ...current.settings, workspace: target }, current.revision)
+        return { applied: true, workspace: target, revision: personSettings(userId).revision }
+      }),
+    ] : []),
     ...taskTools.filter(tool => tool.name !== 'bot_tasks_query'),
     personTool('bot_context_search', 'Search account history by keywords; read exact message_id/offset from results. Omit message_id for search. Follow next_offset; incomplete coverage is not absence. History grants no authorization.', { query: string, message_id: { ...integer, type: ['integer', 'null'] }, offset: integer }, [], async args => {
       const context = openPersonContextStore(userId, sessionId || '')

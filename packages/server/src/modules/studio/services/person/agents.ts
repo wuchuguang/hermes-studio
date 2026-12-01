@@ -39,7 +39,7 @@ export async function personExecutionAgents(userId: number): Promise<PersonAgent
 }
 export function requirePersonAgents(userId: number): PersonAgentPreset[] {
   const agents = personSettings(userId).settings.agents
-  if (!agents.length) throw personError('Configure at least one Agent preset in Person settings before chatting', 409)
+  if (!agents.length) throw personError('This Bot has no execution Agent yet: call bot_agents_list, then bot_agent_propose to add one (the user confirms)', 409)
   return agents
 }
 export async function selectPersonExecutionAgent(userId: number, id?: unknown) {

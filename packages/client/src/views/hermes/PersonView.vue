@@ -259,7 +259,6 @@ async function saveConversationName() {
 }
 async function createDraftConversation(text?: string, attachments?: Attachment[]) {
   if (!newConversationName.value.trim() || creating.value || (!text?.trim() && !attachments?.length)) return false
-  if (!checkExecutionAgent()) return false
   personDeployment?.cancel()
   const deployment = prepareAgentDeployment(personLayout.value?.querySelector('.person-bot-option.selected img'), {
     imageSrc: deploymentUrl(personBot(newConversationBot.value)!.animations.done),
@@ -448,14 +447,8 @@ const draftConfig = computed(() => ({ ...currentModel.value, agent: 'ekko-agent'
 const draftReasoningEfforts = computed(() => newConversationModel.value
   ? modelReasoningEfforts(pickerGroups.value, pickerProvider.value, newConversationModel.value.model)
   : draftDefaults.value?.reasoning_efforts ?? [])
-const needsAgentSetup = computed(() => !(isNewConversation.value ? draftDefaults.value : data.value)?.settings.agents.length)
-function checkExecutionAgent() {
-  if (!needsAgentSetup.value) return true
-  showAgentSetup.value = true
-  return false
-}
+// 不再硬拦: 没有 Agent 时由 Bot 自己通过 bot_agent_propose 提案 (用户确认), 见 services/person/tools.ts
 async function sendMessage(text: string, attachments?: Attachment[]) {
-  if (!checkExecutionAgent()) return false
   await chatStore.sendMessage(text, attachments)
   return true
 }
