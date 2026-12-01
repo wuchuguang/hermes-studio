@@ -84,6 +84,7 @@ export const taskExecutionJoin = `LEFT JOIN person_executions selected_execution
   SELECT id FROM person_executions e WHERE e.owner_user_id=t.owner_user_id AND e.task_id=t.id AND e.requirements_revision=t.requirements_revision ORDER BY ${executionOrder} LIMIT 1),(
   SELECT id FROM person_executions e WHERE e.owner_user_id=t.owner_user_id AND e.task_id=t.id ORDER BY ${executionOrder} LIMIT 1))`
 const taskExecutionColumns = `
+  t.workspace AS workspace,
   json_extract(t.requirements_json, '$.creator_session_id') AS creator_session_id,
   (SELECT title FROM sessions s WHERE s.id=t.session_id) AS session_title,
   selected_execution.id AS execution_id,

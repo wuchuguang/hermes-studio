@@ -6,7 +6,8 @@ export function personTaskPrompt(
   decisions: Pick<PersonInteraction, 'question' | 'answer' | 'answered_by'>[],
 ): string {
   const { goal, handoff, acceptance } = personRequirements(task)
-  const sections = [`# ${task.title}`, goal]
+  const sections = [`# ${task.title}`, goal,
+    '## Working directory\n\nYour working directory is this task\'s workspace; use relative paths inside it. If a tool reports that no project/git root was detected, or any tool fails the same way twice, stop calling it and continue with the tools that work — never retry a failing tool in a loop.']
   if (acceptance) sections.push('## Development handoff\n\nDeliver runnable artifacts, their paths, startup instructions and known limitations. Your assignment is implementation and development checks. The host assigns independent acceptance to a separate verifier; do not perform or report that acceptance.')
   if (handoff) {
     const context = [
