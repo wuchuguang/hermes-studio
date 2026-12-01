@@ -6,6 +6,7 @@ import { personError, personRevision, personText } from '../../contracts/person'
 import { randomUUID } from 'node:crypto'
 import { normalizeDirectoryTarget, requireExistingWorkspaceDirectory } from '../workspace/directory'
 import { defaultWorkspaceSearchRoots, findWorkspaceCandidates } from './workspace-search'
+import { getAgentStatus } from './agent-status'
 import { personExecutionAgents, validatePersonAgents } from './agents'
 import { personProfiles } from './catalog'
 import type { PersonAgentPreset } from '../../contracts/person'
@@ -99,7 +100,7 @@ export function personTools(userId: number, role: PersonRole, taskId?: string, s
     personTool('bot_agents_list', 'List worker Agent IDs and purposes. Follow next_offset. Assess suitability from stated purposes or verified capabilities; if no capable worker is identifiable, use bot_decision_request before dispatching.', { offset: integer }, [], async args => {
       const agents = await personExecutionAgents(userId)
       const offset = Math.max(0, Math.min(agents.length, Math.floor(Number(args.offset) || 0)))
-      return { agents: agents.slice(offset, offset + 5), next_offset: offset + 5 < agents.length ? offset + 5 : null, revision: personSettings(userId).revision }
+      return { agents: agents.slice(offset, offset + 5).map(agent => ({ ...agent, status: getAgentStatus(agent.selection) })), next_offset: offset + 5 < agents.length ? offset + 5 : null, revision: personSettings(userId).revision }
     }),
     personTool('bot_agent_propose', 'Add, change or remove ONE worker Agent preset for this Bot. Use only when the user asks for it, or when this Bot has no Agent yet and the user wants you to set one up; read bot_agents_list first for ids and revision. The user confirms through a question before anything is saved; an unanswered or non-approving reply changes nothing. profile must be an existing one, model must be in that profile catalog, runtime defaults to hermes.', {
       action: { type: 'string', enum: ['create', 'update', 'delete'] }, agent_id: string, name: string, description: string,

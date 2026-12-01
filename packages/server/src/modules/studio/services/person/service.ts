@@ -10,12 +10,15 @@ import { normalizeDirectoryTarget, requireExistingWorkspaceDirectory } from '../
 import { personHasPendingWork } from '../../repositories/person-history-store'
 import { personConversationFlows } from './flow-conversation'
 import { personBackgroundTaskCount } from '../../repositories/person-presence-store'
+import { getAgentStatus } from './agent-status'
 
 export async function personSnapshot(userId: number, sessionId = '', options: { includeFlows?: boolean } = {}) {
   personUser(userId)
   const session = sessionId ? await readPersonSession(userId, sessionId) : { ...await effectivePersonSettings(userId), session: null }
   const busy = personChatBusy(userId, sessionId || undefined)
   return { ...session, tasks: sessionId ? listPersonTasks(userId, '', 0, { sessionId, limit: 100 }) : [],
+    agent_statuses: Object.fromEntries(((session as { settings?: { agents?: Array<{ id: string; selection: Parameters<typeof getAgentStatus>[0] }> } }).settings?.agents || [])
+      .map(agent => [agent.id, getAgentStatus(agent.selection)])),
     active_tasks: sessionId ? listPersonTasks(userId, '', 0, { sessionId, limit: 100, activeOnly: true }) : [],
     active_agent_task_count: sessionId ? personBackgroundTaskCount(userId, sessionId) : 0, memories: await personMemories(userId),
     ...(options.includeFlows === false ? {} : sessionId ? personConversationFlows(userId,sessionId) : { flows:[],active_flow_count:0,active_flows:[] }),

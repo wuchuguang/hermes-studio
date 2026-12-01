@@ -16,6 +16,7 @@ import { personTools, personTool } from './tools'
 import { acknowledgePersonStop, personRunSignal, releasePersonRun } from './tasks'
 import { tickPersonSchedules } from './schedules'
 import { TRANSIENT_RETRY_MAX, planTransientRetry, forgetTransientRetries } from './transient-retry'
+import { noteAgentRunStarted, noteAgentRunEnded, noteAgentRetry } from './agent-status'
 import { deliverPersonResults, readyPersonDelivery } from './delivery'
 import { logger } from '../../public/logging'
 import { requirePersonSession } from '../../repositories/person-session-store'
@@ -101,6 +102,9 @@ async function coordinate(run: PersonExecution, nativeId: string, questionText: 
 async function execute(run: PersonExecution, abort: AbortController) {
   const userId = run.owner_user_id
   let workspaceError: Error | undefined
+  // Agent status is keyed by the execution's selection; only count a run once its runtime actually started.
+  let statusStarted = false
+  const agentSelection = (() => { try { return JSON.parse(run.selection_json) } catch { return {} } })()
   const heartbeat = setInterval(() => {
     try {
       current(run)
@@ -148,7 +152,7 @@ async function execute(run: PersonExecution, abort: AbortController) {
         try {
           current(run)
           if (!kind.endsWith('.delta')) personEvent(run, kind, payload)
-          if (kind === 'run.started') setPersonExecution(current(run), 'running')
+          if (kind === 'run.started') { setPersonExecution(current(run), 'running'); statusStarted = true; noteAgentRunStarted(agentSelection) }
           // The runtime automatically handles approvals; only real questions need coordination.
           if (kind === 'clarify.requested') {
             const id = String(payload.clarify_id || '')
@@ -185,6 +189,7 @@ async function execute(run: PersonExecution, abort: AbortController) {
     const output = (result.output || '').slice(0,2_000_000)
     personTransaction(() => {
       setPersonExecution(current(run), 'finished', { output })
+      if (statusStarted) { noteAgentRunEnded(agentSelection); statusStarted = false }
       const scheduled = personDb().prepare("SELECT id FROM person_schedules WHERE task_id=? AND state IN ('active','paused')").get(task.id)
       const pending = getPersonTask(userId, task.id).pending_count
       const needsAcceptance = keepsAcceptanceOpen(task,run)
@@ -200,6 +205,9 @@ async function execute(run: PersonExecution, abort: AbortController) {
       // 429/限流/5xx/网络抖动: 带退避放回 queued, 调度器到点重新认领, 不让一个 Agent 的额度卡住整个 Bot
       const plan = planTransientRetry(run.id, rawReason)
       if (plan.transient && plan.retry_at) {
+        if (statusStarted) noteAgentRunEnded(agentSelection)
+        statusStarted = false
+        noteAgentRetry(agentSelection, plan.retry_at, rawReason)
         personDb().prepare("UPDATE person_executions SET state='queued',lease_until=?,updated_at=? WHERE id=? AND generation=?").run(plan.retry_at, Date.now(), run.id, run.generation)
         personEvent(run, 'run.retry_scheduled', { attempt: plan.attempt, max: TRANSIENT_RETRY_MAX, retry_at: plan.retry_at, error: rawReason })
         return
@@ -209,6 +217,7 @@ async function execute(run: PersonExecution, abort: AbortController) {
       const acceptance = getPersonAcceptance(run.id)
       if (acceptance && !['passed','failed','blocked','interrupted'].includes(acceptance.state)) setPersonAcceptance(run,'blocked',reason)
       setPersonExecution(actual, 'failed', { error: reason })
+      if (statusStarted) { noteAgentRunEnded(agentSelection, reason); statusStarted = false }
     } catch { /* cancellation wins */ }
   } finally {
     const latest = personDb().prepare('SELECT * FROM person_executions WHERE owner_user_id=? AND id=?').get(userId, run.id) as unknown as PersonExecution | undefined

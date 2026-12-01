@@ -2,7 +2,7 @@
 import { computed, onMounted, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { NAlert, NButton, NInput, NSelect, NSpin } from 'naive-ui'
-import { personRequest, type PersonAgentPreset } from '@/api/person'
+import { personRequest, type AgentRuntimeStatus, type PersonAgentPreset } from '@/api/person'
 import type { AvailableModelGroup } from '@/api/hermes/system'
 import type { CodingAgentId, ChatCodingAgentId } from '@/api/coding-agents'
 import type { StudioAgent } from '@/api/studio/agents'
@@ -16,10 +16,19 @@ import PersonPanelIcon from './PersonPanelIcon.vue'
 import { chatSessionAgentAvatar } from '@/utils/chat-agent-avatar'
 import NativeCodingAgentModelFields from '@/components/hermes/models/NativeCodingAgentModelFields.vue'
 
-const props = defineProps<{ agents: PersonAgentPreset[]; saving: boolean; saveError?: string }>()
+const props = defineProps<{ agents: PersonAgentPreset[]; statuses?: Record<string, AgentRuntimeStatus>; saving: boolean; saveError?: string }>()
 const emit = defineEmits<{ save: [agents: PersonAgentPreset[]] }>()
 const { t, te } = useI18n()
 const draft = ref<PersonAgentPreset[]>([])
+// Runtime chip per Agent: running / cooling down after a rate limit / recently failed / idle.
+const statusMeta = (agent: PersonAgentPreset) => {
+  const status = props.statuses?.[agent.id]
+  const now = Date.now()
+  if (status && status.active > 0) return { state: 'running', label: t('person.agentStatusRunning', { count: status.active }), title: '' }
+  if (status?.cooldown_until && status.cooldown_until > now) return { state: 'limited', title: status.last_error, label: t('person.agentStatusLimited', { retries: status.retries, time: new Date(status.cooldown_until).toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' }) }) }
+  if (status?.last_error_at && now - status.last_error_at < 10 * 60_000 && status.last_error) return { state: 'failed', label: t('person.agentStatusFailed'), title: status.last_error }
+  return { state: 'idle', label: t('person.agentStatusIdle'), title: status?.last_error || '' }
+}
 const groups = ref<Array<AvailableModelGroup & { profile: string }>>([])
 const resourceProfiles = ref<string[]>([])
 const installed = ref<string[]>([])
@@ -138,7 +147,7 @@ onMounted(async () => {
             <p class="agent-description">{{ agent.description }}</p>
             <div class="agent-model"><span class="tile-meta">{{ t('person.chooseModel') }}</span><span>{{ agent.selection.model || t('codingAgents.nativeModelDefault') }}</span></div>
             <div class="agent-reasoning"><span class="tile-meta">{{ t('chat.reasoningEffort.tooltip') }}</span><span>{{ reasoningLabel(agent) }}</span></div>
-            <footer class="tile-footer"><span class="tile-meta">{{ agent.selection.profile }}</span><div class="tile-actions"><NButton quaternary size="small" :disabled="saving" @click="draft.splice(index, 1)">{{ t('common.delete') }}</NButton><NButton secondary size="small" :disabled="saving" @click="editingId = agent.id">{{ t('common.edit') }}</NButton></div></footer>
+            <footer class="tile-footer"><span class="agent-status" :data-state="statusMeta(agent).state" :title="statusMeta(agent).title" :aria-label="statusMeta(agent).label">{{ statusMeta(agent).label }}</span><span class="tile-meta">{{ agent.selection.profile }}</span><div class="tile-actions"><NButton quaternary size="small" :disabled="saving" @click="draft.splice(index, 1)">{{ t('common.delete') }}</NButton><NButton secondary size="small" :disabled="saving" @click="editingId = agent.id">{{ t('common.edit') }}</NButton></div></footer>
           </article>
         </div>
         <div v-if="dirty" class="editor-actions"><NButton :disabled="saving" @click="draft = JSON.parse(JSON.stringify(agents))">{{ t('common.cancel') }}</NButton><NButton type="primary" :loading="saving" :disabled="!valid || !!error" @click="save">{{ t('common.save') }}</NButton></div>
@@ -152,6 +161,12 @@ onMounted(async () => {
 @use './person-panels';
 .agent-identity { display: flex; align-items: center; gap: 14px; }
 .agent-identity > div { min-width: 0; flex: 1; }
+.agent-status { display: inline-flex; align-items: center; gap: 6px; padding: 1px 8px; border-radius: 999px; font-size: 12px; line-height: 18px; white-space: nowrap; }
+.agent-status::before { content: ''; width: 7px; height: 7px; border-radius: 50%; background: currentColor; opacity: .85; }
+.agent-status[data-state='running'] { color: #16a34a; background: rgba(34, 197, 94, .12); }
+.agent-status[data-state='limited'] { color: #d97706; background: rgba(245, 158, 11, .14); }
+.agent-status[data-state='failed'] { color: #dc2626; background: rgba(239, 68, 68, .12); }
+.agent-status[data-state='idle'] { color: #6b7280; background: rgba(127, 127, 127, .1); }
 .agent-identity h3, .editor-heading h3, .agent-runtime-label { min-width: 0; overflow: hidden; white-space: nowrap; text-overflow: ellipsis; }
 .agent-runtime-label { display: block; }
 .editor-heading h3 { flex: 1; }

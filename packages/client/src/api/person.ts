@@ -56,8 +56,13 @@ export interface PersonFlowConversation {
 export function fetchPersonFlowConversation(flowId: string, beforeId?: number, signal?: AbortSignal) {
   return personRequest<PersonFlowConversation>(`/flows/${encodeURIComponent(flowId)}/messages${beforeId ? `?before_id=${beforeId}` : ''}`,undefined,'GET',signal)
 }
+export interface AgentRuntimeStatus {
+  active: number; cooldown_until: number | null; retries: number; last_error: string; last_error_at: number | null; last_finished_at: number | null
+}
 export interface PersonSnapshot {
   active_tasks?: PersonTask[]
+  /** Runtime status per execution Agent id (active runs, rate-limit cooldown, last error). */
+  agent_statuses?: Record<string, AgentRuntimeStatus>
   active_agent_task_count?: number
   session: SessionSummary | null
   settings: PersonGeneralSettings & { model: PersonModel | null; reasoningEffort: string; agents: PersonAgentPreset[]; workspace: string }; revision: number; busy: boolean
