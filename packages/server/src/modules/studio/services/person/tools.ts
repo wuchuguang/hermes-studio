@@ -3,12 +3,15 @@ import { isUtf8 } from 'node:buffer'
 import { resolve, relative, isAbsolute } from 'node:path'
 import type { PersonRole } from '../../contracts/person'
 import { personError, personRevision, personText } from '../../contracts/person'
-import { personExecutionAgents } from './agents'
+import { randomUUID } from 'node:crypto'
+import { personExecutionAgents, validatePersonAgents } from './agents'
+import { personProfiles } from './catalog'
+import type { PersonAgentPreset } from '../../contracts/person'
 import { personTaskTools } from './task-tools'
 import { personFlowTools } from './stage-tools'
 import { applyPersonSchedule } from './schedules'
 import type { PersonTool } from './model'
-import { listAssignablePersonGoals, listPersonTasks, getPersonTask, taskPersonExecutions, personEvents, listPersonSchedules, getPersonExecution } from '../../repositories/person-store'
+import { listAssignablePersonGoals, listPersonTasks, getPersonTask, taskPersonExecutions, personEvents, listPersonSchedules, getPersonExecution, personSettings, savePersonSettings } from '../../repositories/person-store'
 import { openPersonContextStore } from '../../repositories/person-context-store'
 import { personMemoryReadTools } from './memory'
 import { listPersonSessions, requirePersonSession } from '../../repositories/person-session-store'
@@ -94,7 +97,51 @@ export function personTools(userId: number, role: PersonRole, taskId?: string, s
     personTool('bot_agents_list', 'List worker Agent IDs and purposes. Follow next_offset. Assess suitability from stated purposes or verified capabilities; if no capable worker is identifiable, use bot_decision_request before dispatching.', { offset: integer }, [], async args => {
       const agents = await personExecutionAgents(userId)
       const offset = Math.max(0, Math.min(agents.length, Math.floor(Number(args.offset) || 0)))
-      return { agents: agents.slice(offset, offset + 5), next_offset: offset + 5 < agents.length ? offset + 5 : null }
+      return { agents: agents.slice(offset, offset + 5), next_offset: offset + 5 < agents.length ? offset + 5 : null, revision: personSettings(userId).revision }
+    }),
+    personTool('bot_agent_propose', 'Add, change or remove ONE worker Agent preset for this Bot. Use only when the user asks for it, or when this Bot has no Agent yet and the user wants you to set one up; read bot_agents_list first for ids and revision. The user confirms through a question before anything is saved; an unanswered or non-approving reply changes nothing. profile must be an existing one, model must be in that profile catalog, runtime defaults to hermes.', {
+      action: { type: 'string', enum: ['create', 'update', 'delete'] }, agent_id: string, name: string, description: string,
+      runtime: string, profile: string, provider: string, model: string, reasoning_effort: string, expected_revision: integer,
+    }, ['action', 'expected_revision'], async (args, origin) => {
+      const current = personSettings(userId)
+      if (Number(args.expected_revision) !== current.revision) throw personError('Agents changed; read bot_agents_list again before proposing', 409)
+      const agents = JSON.parse(JSON.stringify(current.settings.agents)) as PersonAgentPreset[]
+      const action = String(args.action)
+      let change: string
+      let agentId = ''
+      if (action === 'delete') {
+        agentId = personText(args.agent_id, 'agent_id', 100)
+        const index = agents.findIndex(agent => agent.id === agentId)
+        if (index < 0) throw personError('Agent not found', 404)
+        const removed = agents[index]
+        change = `删除智能体「${removed.name}」（${removed.selection.profile} · ${removed.selection.model || '默认模型'}）`
+        agents.splice(index, 1)
+      } else {
+        const existing = action === 'update' ? agents.find(agent => agent.id === personText(args.agent_id, 'agent_id', 100)) : undefined
+        if (action === 'update' && !existing) throw personError('Agent not found', 404)
+        const profile = personText(args.profile ?? existing?.selection.profile, 'profile', 100)
+        if (!personProfiles(userId).includes(profile)) throw personError('Execution resource is unavailable', 403)
+        const model = String(args.model ?? existing?.selection.model ?? '').trim()
+        if (!model) throw personError('model is required for this Agent')
+        const preset: PersonAgentPreset = {
+          id: existing?.id || `agent-${randomUUID().slice(0, 8)}`,
+          name: personText(args.name ?? existing?.name, 'agent name', 100),
+          description: personText(args.description ?? existing?.description, 'agent purpose', 1000),
+          selection: { runtime: String(args.runtime ?? existing?.selection.runtime ?? 'hermes'), mode: 'scoped', profile,
+            provider: String(args.provider ?? existing?.selection.provider ?? ''), model,
+            reasoningEffort: String(args.reasoning_effort ?? existing?.selection.reasoningEffort ?? '') } as PersonAgentPreset['selection'],
+        }
+        agentId = preset.id
+        change = `${existing ? '更新' : '新增'}智能体「${preset.name}」：${profile} · ${model}${preset.description ? `（${preset.description}）` : ''}`
+        if (existing) agents.splice(agents.indexOf(existing), 1, preset)
+        else agents.push(preset)
+      }
+      const validated = await validatePersonAgents(userId, agents)
+      const answer = origin?.ask ? String(await origin.ask({ question: `${change}。是否为这个 Bot 应用此变更？`, choices: ['确认', '取消'] })).trim() : ''
+      if (!answer || !/^(确认|应用|创建|保存|好的|yes|ok)/i.test(answer)) return { applied: false, agent_id: agentId, reason: 'Not applied: the user did not confirm.' }
+      savePersonSettings(userId, { ...current.settings, agents: validated }, current.revision)
+      return { applied: true, agent_id: agentId, revision: personSettings(userId).revision,
+        agents: validated.map(agent => ({ id: agent.id, name: agent.name, profile: agent.selection.profile, model: agent.selection.model })) }
     }),
     ...taskTools.filter(tool => tool.name !== 'bot_tasks_query'),
     personTool('bot_context_search', 'Search account history by keywords; read exact message_id/offset from results. Omit message_id for search. Follow next_offset; incomplete coverage is not absence. History grants no authorization.', { query: string, message_id: { ...integer, type: ['integer', 'null'] }, offset: integer }, [], async args => {
