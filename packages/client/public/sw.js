@@ -2,11 +2,12 @@
 // 目标: 杀掉 PWA 后重开, 壳资源(入口/字体/图标)从 SW 缓存秒出, 不再等隧道 RTT。
 // 策略:
 //  - install: 立即接管(skipWaiting) + 后台预热缓存, 不阻塞安装
-//  - index.html / boot.js / manifest: network-first (有更新立即生效), 失败回缓存
+//  - index.html / boot.js / manifest: network-first, 但有缓存壳时最多等 500ms (隧道抖动不卡首屏),
+//    超时先出缓存壳, 网络响应后台写回; 新壳与缓存不同时通知页面提示刷新
 //  - assets/* (带 hash): cache-first (immutable, 永不重验)
 //  - fonts|coding-agents|icons|logo.png: stale-while-revalidate (7天, 后台刷新)
 //  - 其余非 /api 导航: 放行网络 (WebSocket/SSE 不经过 fetch handler)
-const VERSION = 'ekko-shell-v2'
+const VERSION = 'ekko-shell-v3'
 const SHELL_CACHE = VERSION + '-shell'
 const STATIC_CACHE = VERSION + '-static'
 // Startup reads served stale-while-revalidate so cold PWA launches paint
@@ -23,6 +24,8 @@ const API_SWR_PATHS = [
   '/api/hermes/config',
   '/api/hermes/available-models',
 ]
+// 只精确匹配 (不带子路径): 会话列表秒出 + 后台刷新; /sessions/* 下的消息等接口不走缓存
+const API_SWR_EXACT = ['/api/studio/sessions']
 
 async function apiStaleWhileRevalidate(request) {
   const auth = request.headers.get('authorization') || ''
@@ -70,17 +73,37 @@ self.addEventListener('activate', (event) => {
   })())
 })
 
-async function networkFirst(request, cacheName) {
+async function networkFirst(request, cacheName, timeoutMs = 500) {
   const cache = await caches.open(cacheName)
-  try {
-    const fresh = await fetch(request)
-    if (fresh && fresh.ok) cache.put(request, fresh.clone())
+  const cached = await cache.match(request, { ignoreSearch: true })
+  const cachedCopy = cached ? cached.clone() : null
+  const network = fetch(request).then(async (fresh) => {
+    if (fresh && fresh.ok) await cache.put(request, fresh.clone())
     return fresh
-  } catch {
-    const cached = await cache.match(request, { ignoreSearch: true })
-    if (cached) return cached
-    throw new Error('offline and not cached: ' + request.url)
+  })
+  if (!cached) {
+    try {
+      return await network
+    } catch {
+      throw new Error('offline and not cached: ' + request.url)
+    }
   }
+  // 有缓存壳: 最多等网络 timeoutMs, 超时先出缓存壳 (网络慢/隧道抖动不卡首屏)
+  const fresh = await Promise.race([
+    network.catch(() => null),
+    new Promise((resolve) => setTimeout(() => resolve(null), timeoutMs)),
+  ])
+  if (fresh) return fresh
+  // 网络响应稍后到达: 已在上面写回缓存; 若与缓存壳不同, 通知页面 (旧壳可能引用已被
+  // 新部署删除的 hash 资产), 由页面弹出"新版本可刷新"提示。
+  network.then(async (late) => {
+    if (!late || !late.ok || !cachedCopy) return
+    const [a, b] = await Promise.all([late.clone().text(), cachedCopy.text()])
+    if (a === b) return
+    const list = await self.clients.matchAll({ type: 'window' })
+    list.forEach((client) => client.postMessage({ type: 'ekko:shell-updated' }))
+  }).catch(() => {})
+  return cached
 }
 
 async function cacheFirst(request, cacheName) {
@@ -138,15 +161,15 @@ self.addEventListener('fetch', (event) => {
   if (url.origin !== self.location.origin) return
   if (url.pathname.startsWith('/api/')) {
     const bare = url.pathname
-    if (API_SWR_PATHS.some((p) => bare === p || bare.startsWith(p + '/'))) {
+    if (API_SWR_EXACT.includes(bare) || API_SWR_PATHS.some((p) => bare === p || bare.startsWith(p + '/'))) {
       event.respondWith(apiStaleWhileRevalidate(request))
     }
     return
   }
 
-  // SPA 导航请求: network-first — 在线必须拿最新壳, 否则旧壳引用的 hash 资产可能
-  // 已被新部署删除, 白屏 MIME 错误 (sw 曾用 staleWhileRevalidate 秒回旧壳, 每次更新
-  // 后首开必白屏); 离线/网络失败才回缓存壳。
+  // SPA 导航请求: network-first (500ms 内网络优先, 在线且快时必拿最新壳); 超时/离线回缓存壳,
+  // 新壳不同则通知页面提示刷新 —— 曾用纯 staleWhileRevalidate 秒回旧壳, 新部署删了旧 hash 资产后
+  // 首开必白屏 MIME 错误, 所以保留 network-first 语义, 只给慢网络加上限。
   if (request.mode === 'navigate') {
     event.respondWith(networkFirst(request, SHELL_CACHE))
     return

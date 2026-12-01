@@ -32,13 +32,23 @@ export function useClientBuildRefresh(intervalMs = 120_000) {
     }
   }
 
+  // SW 在导航超时回了缓存壳、且后台拿到的新壳与之不同时发此消息 (见 public/sw.js)
+  function onServiceWorkerMessage(event: MessageEvent) {
+    if (event.data?.type === 'ekko:shell-updated') {
+      newBuildAvailable.value = true
+      stop()
+    }
+  }
+
   function start() {
     if (timer) return
+    navigator.serviceWorker?.addEventListener('message', onServiceWorkerMessage)
     void check()
     timer = setInterval(() => void check(), intervalMs)
   }
 
   function stop() {
+    navigator.serviceWorker?.removeEventListener('message', onServiceWorkerMessage)
     if (timer) {
       clearInterval(timer)
       timer = null
