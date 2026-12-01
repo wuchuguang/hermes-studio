@@ -15,6 +15,7 @@ import { runPersonModel } from './model'
 import { personTools, personTool } from './tools'
 import { acknowledgePersonStop, personRunSignal, releasePersonRun } from './tasks'
 import { tickPersonSchedules } from './schedules'
+import { TRANSIENT_RETRY_MAX, planTransientRetry, forgetTransientRetries } from './transient-retry'
 import { deliverPersonResults, readyPersonDelivery } from './delivery'
 import { logger } from '../../public/logging'
 import { requirePersonSession } from '../../repositories/person-session-store'
@@ -195,7 +196,15 @@ async function execute(run: PersonExecution, abort: AbortController) {
   } catch (error) {
     try {
       const actual = current(run)
-      const reason = error instanceof Error ? error.message : 'Task failed'
+      const rawReason = error instanceof Error ? error.message : 'Task failed'
+      // 429/限流/5xx/网络抖动: 带退避放回 queued, 调度器到点重新认领, 不让一个 Agent 的额度卡住整个 Bot
+      const plan = planTransientRetry(run.id, rawReason)
+      if (plan.transient && plan.retry_at) {
+        personDb().prepare("UPDATE person_executions SET state='queued',lease_until=?,updated_at=? WHERE id=? AND generation=?").run(plan.retry_at, Date.now(), run.id, run.generation)
+        personEvent(run, 'run.retry_scheduled', { attempt: plan.attempt, max: TRANSIENT_RETRY_MAX, retry_at: plan.retry_at, error: rawReason })
+        return
+      }
+      const reason = plan.transient ? `${rawReason} (transient provider error; gave up after ${TRANSIENT_RETRY_MAX} retries)` : rawReason
       failBotVerification(run,reason)
       const acceptance = getPersonAcceptance(run.id)
       if (acceptance && !['passed','failed','blocked','interrupted'].includes(acceptance.state)) setPersonAcceptance(run,'blocked',reason)
@@ -205,6 +214,7 @@ async function execute(run: PersonExecution, abort: AbortController) {
     const latest = personDb().prepare('SELECT * FROM person_executions WHERE owner_user_id=? AND id=?').get(userId, run.id) as unknown as PersonExecution | undefined
     if (latest && ['failed','finished','interrupted'].includes(latest.state)) personDb().prepare("UPDATE person_interactions SET state='expired',revision=revision+1 WHERE execution_id=? AND state='pending'").run(run.id)
     if (latest && ['failed','finished','interrupted'].includes(latest.state)) {
+      forgetTransientRetries(run.id)
       if (latest.state === 'interrupted') {
         personEvent(latest, 'run.interrupted', {
           execution_id: latest.id,
@@ -249,6 +259,7 @@ export async function tickPersonWork() {
     }
     const queued = db.prepare(`SELECT e.* FROM person_executions e JOIN session_tasks t ON t.id=e.task_id
       WHERE e.state='queued' AND e.requirements_revision=t.requirements_revision
+      AND (e.lease_until IS NULL OR e.lease_until<=${Date.now()})
       AND NOT EXISTS(SELECT 1 FROM person_task_redirects r WHERE r.task_id=t.id AND r.state IN ('waiting','cancelling')) ORDER BY e.created_at`).all() as unknown as PersonExecution[]
     for (const next of queued) {
       if (active.size >= 12) break
