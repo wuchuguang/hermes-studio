@@ -216,7 +216,16 @@ export function personTaskTools(userId: number, currentSessionId: string): Perso
     const action = args.action as Action
     if (Object.keys(args).some(key => !['task_ref', 'action', ...actionFields[action]].includes(key))) throw personError(`Unsupported fields for ${action}`)
     if (actionRequired[action]?.some(key => args[key] === undefined)) throw personError(`${action} requires ${actionRequired[action]!.join(', ')}`)
-    const reference = references.get(String(args.task_ref))
+    let reference = references.get(String(args.task_ref))
+    if ((!reference || reference.expiresAt <= Date.now()) && String(args.task_ref).includes('-')) {
+      // 经理常直接传 task_id; 接受它并登记为引用, 免得白绕一轮 INVALID_TASK_REF
+      try {
+        const task = getPersonTask(userId, String(args.task_ref))
+        expose(task)
+        const entry = [...references.values()].find(value => value.task.id === task.id && value.expiresAt > Date.now())
+        if (entry) { references.set(String(args.task_ref), entry); reference = entry }
+      } catch { /* fall through to the normal INVALID_TASK_REF below */ }
+    }
     if (!reference || reference.expiresAt <= Date.now()) return failure('INVALID_TASK_REF', 'Task reference is unknown or expired', queryAgain)
     const { task, assignable } = reference
     if (!actions(task, assignable, currentSessionId,!!personTaskStage(userId,task.id)).includes(action)) return failure('ACTION_NOT_ALLOWED', 'Action is unavailable for the queried task state', queryAgain, task.id)

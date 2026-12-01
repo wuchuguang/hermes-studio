@@ -11,6 +11,7 @@ import { logger } from '../../public/logging'
 import { personTurnWorkspace } from './workspace'
 import { validatePersonSelection } from './catalog'
 import { selectPersonExecutionAgent } from './agents'
+import { TASK_FAILURE_CIRCUIT, consecutiveTaskFailures } from './task-circuit'
 import { savePersonTaskOrigin, assertPersonDeliveryOrigin, stopPersonTaskReturns, readyPersonDelivery } from './delivery'
 import { requirePersonSession } from '../../repositories/person-session-store'
 import { personRequirements } from '../../contracts/person-flow'
@@ -113,7 +114,14 @@ export async function applyPersonTask(userId: number, input: Record<string, unkn
   if (acceptance && (input.next_steps !== undefined || input.return_expectation !== undefined)) throw personError('Acceptance is unavailable for legacy task routes; use standalone background tasks')
   const selection = ['create','adopt'].includes(action) ? await selectPersonExecutionAgent(userId, input.agent_id) : null
   if (selection) await validatePersonSelection(userId, selection)
-  if (action === 'start') await validatePersonSelection(userId, JSON.parse(getPersonTask(userId, String(input.task_id)).selection_json))
+  if (action === 'start') {
+    const task = getPersonTask(userId, String(input.task_id))
+    await validatePersonSelection(userId, JSON.parse(task.selection_json))
+    // 熔断: 同一份需求连续失败 N 次就不再让经理盲目 continue; 改需求(update 会升 revision)或人工排查后再启
+    if (consecutiveTaskFailures(task.id, task.requirements_revision) >= TASK_FAILURE_CIRCUIT) {
+      throw personError(`Task failed ${TASK_FAILURE_CIRCUIT} times in a row with the same requirements; inspect the last error (bot_tasks_query), fix the cause or update the requirements before starting it again`, 409)
+    }
+  }
   if (action === 'verify') await validateBotVerifier(userId,getPersonTask(userId,String(input.task_id)))
   if (action === 'advance') {
     const task = getPersonTask(userId, String(input.task_id)), flow = personRequirements(task).flow

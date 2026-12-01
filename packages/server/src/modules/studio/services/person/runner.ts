@@ -190,6 +190,8 @@ async function execute(run: PersonExecution, abort: AbortController) {
     personTransaction(() => {
       setPersonExecution(current(run), 'finished', { output })
       if (statusStarted) { noteAgentRunEnded(agentSelection); statusStarted = false }
+      // 任务的更新执行已完成: 更早的未完成执行(如重启时被中断的那个)不再回调, 避免经理多报一段"中断无输出"
+      personDb().prepare("UPDATE person_deliveries SET state='cancelled',error='superseded by a newer execution',updated_at=? WHERE state IN ('waiting','pending') AND execution_id IN (SELECT id FROM person_executions WHERE task_id=? AND id<>?)").run(Date.now(), task.id, run.id)
       const scheduled = personDb().prepare("SELECT id FROM person_schedules WHERE task_id=? AND state IN ('active','paused')").get(task.id)
       const pending = getPersonTask(userId, task.id).pending_count
       const needsAcceptance = keepsAcceptanceOpen(task,run)
@@ -290,14 +292,44 @@ export function startPersonWork() {
   recoverBotVerifications()
   recoverPersonStages()
   recoverStageConfirmations()
+  resumeLostPersonRuns()
   // Queue entries are process-local; recover delivery receipts after restart.
   personDb().prepare("UPDATE person_deliveries SET state='pending',error='' WHERE state='queued'").run()
   personDb().prepare("UPDATE person_deliveries SET state='pending' WHERE state='waiting' AND execution_id IN (SELECT id FROM person_executions WHERE state IN ('finished','failed','interrupted'))").run()
   timer = setInterval(() => { void tickPersonWork().catch(error => logger.warn(error, 'Person scheduler failed')) }, 3000)
   timer.unref()
 }
+/**
+ * Executions that were live when the process died are re-queued once (same session, same brief), so the
+ * worker continues its conversation after a deploy instead of needing a manual continue. Marked via the error
+ * column so a crash loop never auto-resumes the same run twice; the second time it stays interrupted.
+ */
+function resumeLostPersonRuns() {
+  const db = personDb()
+  const lost = db.prepare("SELECT id, owner_user_id FROM person_executions WHERE state IN ('starting','running') AND insertion_phase IS NULL AND (error IS NULL OR error NOT LIKE '%resumed after restart%') AND task_id IN (SELECT id FROM session_tasks WHERE status='open')").all() as Array<{ id: string; owner_user_id: number }>
+  for (const { id, owner_user_id } of lost) {
+    const changed = db.prepare("UPDATE person_executions SET state='queued',generation=generation+1,lease_until=NULL,error='resumed after restart',updated_at=? WHERE id=? AND state IN ('starting','running')").run(Date.now(), id)
+    if (!changed.changes) continue
+    const run = getPersonExecution(owner_user_id, id)
+    personEvent(run, 'run.resumed_after_restart', {})
+    logger.info({ execution: id }, 'Person execution re-queued after restart')
+  }
+}
+/** Wait briefly for live runs to finish before stopPersonWork() interrupts them (bounded by the shutdown deadline). */
+export function drainPersonRuns(timeoutMs = Number(process.env.HERMES_PERSON_SHUTDOWN_DRAIN_MS) || 5_000) {
+  const deadline = Date.now() + timeoutMs
+  return new Promise<void>(resolve => {
+    const check = () => {
+      if (!active.size || Date.now() >= deadline) return resolve()
+      setTimeout(check, 500).unref()
+    }
+    check()
+  })
+}
 export async function stopPersonWork() {
   if (timer) clearInterval(timer); timer = undefined
+  if (active.size) logger.info({ active: active.size }, 'Person shutdown: waiting for live runs')
+  await drainPersonRuns()
   await stopStageConfirmations()
   for (const { run, abort } of active.values()) {
     personDb().prepare("UPDATE person_executions SET state='interrupted',generation=generation+1 WHERE id=? AND generation=?").run(run.id, run.generation)
