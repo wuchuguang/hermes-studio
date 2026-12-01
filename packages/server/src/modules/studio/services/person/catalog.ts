@@ -70,7 +70,13 @@ function personModelAllowed(group: any, model: string) {
 /** UI catalog only: these groups never enter the model's context or expose credentials. */
 async function personModelCatalogImpl(userId: number) {
   const groups = []
-  for (const profile of personProfiles(userId)) {
+  // 快速选单只给「当前生效 profile」的服务商 (规则同 effectivePersonSettings: 已保存选择的
+  // profile → sticky 默认 → default)。助理一次只在一个 profile 上跑; 列全部 profile 会让同一
+  // 服务商重复 N 次, 且每个 profile 都要串行重拉一遍服务商模型列表 (13 个 profile 实测数秒)。
+  // 换 profile 走「执行 Agent」设置面板 (/agent-models)。选择的 profile 已不存在时回退到全部。
+  const profiles = personProfiles(userId)
+  const current = personSettings(userId).settings.model?.profile || getActiveProfileName() || 'default'
+  for (const profile of profiles.includes(current) ? [current] : profiles) {
     const catalog = await personRuntime().modelConfig(profile)
     for (const group of catalog.groups) {
       const models = group.models.filter(model => personModelAllowed(group, model))

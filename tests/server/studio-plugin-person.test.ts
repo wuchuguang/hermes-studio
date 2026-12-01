@@ -1,5 +1,5 @@
 import { beforeEach, expect, it, vi } from 'vitest'
-const state = vi.hoisted(() => ({ id: 'plugin:omp/omp', modes: ['global', 'scoped'], surfaces: ['chat'], status: vi.fn(), models: vi.fn() }))
+const state = vi.hoisted(() => ({ id: 'plugin:omp/omp', modes: ['global', 'scoped'], surfaces: ['chat'], status: vi.fn(), models: vi.fn(), settings: {} as Record<string, any> }))
 vi.mock('../../packages/server/src/modules/studio/repositories/users-store', () => ({
   findUserById: (id: number) => ({ id, status: 'active', role: 'admin', profiles: ['work', 'other'] }),
   listUserProfiles: () => [{ profile_name: 'work' }, { profile_name: 'other' }], userCanAccessProfile: () => true, getDefaultProfileForUser: () => 'work',
@@ -11,7 +11,7 @@ vi.mock('../../packages/server/src/modules/studio/public/person-runtime', () => 
   nativeModels: state.models,
   modelConfig: async () => ({ groups: [{ provider: 'openai-codex', models: ['family/model'], api_mode: 'codex_responses' }] }),
 }) }))
-vi.mock('../../packages/server/src/modules/studio/repositories/person-store', () => ({ personSettings: () => ({ settings: {} }) }))
+vi.mock('../../packages/server/src/modules/studio/repositories/person-store', () => ({ personSettings: () => ({ settings: state.settings }) }))
 vi.mock('../../packages/server/src/modules/studio/services/compression-policy', () => ({ readCompressionPolicy: () => ({}) }))
 vi.mock('../../packages/server/src/modules/studio/public/provider-runtime', () => ({ getModelContextLength: () => 64000 }))
 vi.mock('../../packages/server/src/modules/studio/services/agents/registry', () => {
@@ -51,10 +51,18 @@ it('accepts full plugin IDs when saving a Bot execution preset', async () => {
   expect(await validatePersonAgents(2, [{ id: 'developer', name: '开发者', description: '开发任务', selection: selection() }])).toMatchObject([{ selection: { runtime: state.id } }])
 })
 it('advertises gateway auth for Bot model choices without changing logical identities', async () => {
+  state.settings = {}
   const result = await personModelCatalog(2)
-  expect(result.groups).toHaveLength(2)
+  expect(result.groups).toHaveLength(1)
   for (const group of result.groups) {
-    expect(group).toMatchObject({ provider: 'openai-codex', models: ['family/model'], supports_gateway_auth: true })
+    expect(group).toMatchObject({ profile: 'work', provider: 'openai-codex', models: ['family/model'], supports_gateway_auth: true })
     expect(group).not.toHaveProperty('api_key')
   }
+})
+it('scopes the quick model picker to the saved profile, falling back to every profile when it is gone', async () => {
+  state.settings = { model: { profile: 'other' } }
+  expect((await personModelCatalog(2)).groups.map(group => group.profile)).toEqual(['other'])
+  state.settings = { model: { profile: 'deleted-profile' } }
+  expect((await personModelCatalog(2)).groups.map(group => group.profile)).toEqual(['other', 'work'])
+  state.settings = {}
 })
