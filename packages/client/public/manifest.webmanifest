@@ -1,6 +1,6 @@
 {
-  "name": "Ekko Studio",
-  "short_name": "Ekko Studio",
+  "name": "Hermes Studio",
+  "short_name": "Hermes",
   "description": "Ekko Studio is a local-first AI workspace for multi-agent chat, coding, and visual workflows, available on desktop and the web.",
   "start_url": "/#/hermes/chat",
   "scope": "/",
@@ -9,10 +9,22 @@
   "theme_color": "#f7f7f4",
   "icons": [
     {
-      "src": "/logo.png",
-      "sizes": "1254x1254",
+      "src": "/icons/icon-192.png",
+      "sizes": "192x192",
       "type": "image/png",
-      "purpose": "any maskable"
+      "purpose": "any"
+    },
+    {
+      "src": "/icons/icon-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "any"
+    },
+    {
+      "src": "/icons/icon-maskable-512.png",
+      "sizes": "512x512",
+      "type": "image/png",
+      "purpose": "maskable"
     }
   ]
 }

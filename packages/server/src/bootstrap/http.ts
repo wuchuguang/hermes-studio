@@ -456,7 +456,10 @@ export async function bootstrap() {
   }
   if (shutdownRequested) return
 
-  const app = new Koa()
+  // Behind nginx -> SSH tunnel every client is 127.0.0.1 unless X-Forwarded-For is
+  // honored; only the last (nginx-appended) hop is trusted so it cannot be spoofed.
+  const app = new Koa({ proxy: true })
+  app.maxIpsCount = 1
   // Initialize all web-ui SQLite tables
   const { initAllStores } = await import('../modules/studio/infrastructure/database/init')
   initAllStores()
