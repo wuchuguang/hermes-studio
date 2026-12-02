@@ -56,7 +56,10 @@ export function resolveRunSource(source?: string, sessionId?: string): ChatRunSo
 }
 
 export async function loadSessionStateFromDb(sid: string, _sessionMap: Map<string, SessionState>): Promise<SessionState> {
-  return readSessionStateFromDb(sid)
+  // Await the real load: the sync placeholder below carries isWorking: true as a
+  // loading lock, and resume used to emit that to clients as a finished-looking
+  // run ("正在执行" forever) with an empty message page.
+  return readSessionStateFromDbAsync(sid)
 }
 
 /** Synchronous-entry variant: fires the async hydration and returns an empty
