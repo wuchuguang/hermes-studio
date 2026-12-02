@@ -79,6 +79,8 @@
 - **X2** `bad7bcc` 删 API relay 侧栏菜单；新建/搜索并排布局（`PageSidebarNav.vue`）
 - **X3** `39850ba` 启动 API 去重 + monaco 懒加载（FileEditor.vue onMounted 动态 import，3.7MB chunk 移出首屏）
 - **X4** `704732c` 期间的项目基建：`routes/projects.ts` 等已含在 W2
+- **X5** `e326b693` resume 真正等待会话状态加载（`load-state.ts`）：0.7.38 合并时 `loadSessionStateFromDb` 返回的是 `isWorking:true` 占位态，重启后首次 resume 把「正在执行」发给客户端且无人纠正（Person 页任务做完仍显示执行中）。merge 时保留 `return readSessionStateFromDbAsync(sid)`，同步占位 `readSessionStateFromDb` 仅供 `getOrCreateSession`
+- **X6** `c8448e0c` 线上部署加固：Koa `proxy=true`+`maxIpsCount=1`（nginx→SSH 隧道下登录限速器否则把全站当 127.0.0.1，一人错 10 次全站锁 1h）；manifest 改 Hermes Studio + 192/512/maskable 图标（`public/icons/`）；`logo-loading.css` 内联进 `index.html`（少一个渲染阻塞 RTT）
 
 ## 已知上游改名风险
 
