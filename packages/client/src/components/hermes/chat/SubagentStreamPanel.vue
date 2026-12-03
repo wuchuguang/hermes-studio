@@ -9,11 +9,15 @@ import VirtualMessageList from './VirtualMessageList.vue'
 
 const props = defineProps<{
   stream: SubagentStream | null
+  streams?: SubagentStream[]
+  stopping?: boolean
   agent?: ChatAgentAvatar
 }>()
 
 const emit = defineEmits<{
   close: []
+  stop: [subagentId: string]
+  select: [subagentId: string]
 }>()
 
 const { t } = useI18n()
@@ -34,6 +38,12 @@ const taskPosition = computed(() => {
 })
 
 const isRunning = computed(() => props.stream?.status === 'running')
+const isPiRuntime = computed(() => {
+  const stream = props.stream
+  if (!stream) return false
+  return stream.runtime === 'pi' || stream.subagentId.startsWith('pi:')
+})
+const hasMultipleStreams = computed(() => (props.streams?.length || 0) > 1)
 
 const currentReasoningEntry = computed(() => {
   if (!isRunning.value) return null
@@ -82,6 +92,11 @@ const metrics = computed(() => {
   const stream = props.stream
   if (!stream) return []
   const values: Array<{ key: string; value: string }> = []
+  if (stream.repo) {
+    const repoParts = stream.repo.split(/[\\/]/).filter(Boolean)
+    const repoName = repoParts[repoParts.length - 1]
+    if (repoName) values.push({ key: 'repo', value: repoName })
+  }
   if (stream.model) values.push({ key: 'model', value: stream.model })
   if (stream.toolCount != null) values.push({ key: 'tools', value: t('subagent.tools', { count: stream.toolCount }) })
   if (stream.inputTokens != null || stream.outputTokens != null) {
@@ -92,6 +107,9 @@ const metrics = computed(() => {
         output: formatCount(stream.outputTokens || 0),
       }),
     })
+  }
+  if (stream.costUsd != null && stream.costUsd > 0) {
+    values.push({ key: 'cost', value: `$${stream.costUsd.toFixed(4)}` })
   }
   if (stream.durationSeconds != null) values.push({ key: 'duration', value: formatDuration(stream.durationSeconds) })
   return values
@@ -197,7 +215,7 @@ onBeforeUnmount(stopElapsedTimer)
       <div class="subagent-stream-heading">
         <div class="subagent-stream-kicker">
           <span class="subagent-live-dot" :class="{ active: stream?.status === 'running' }" aria-hidden="true"></span>
-          <span>{{ t('subagent.title') }}</span>
+          <span>{{ isPiRuntime ? t('subagent.piTitle') : t('subagent.title') }}</span>
           <span v-if="taskPosition" class="subagent-task-position">{{ taskPosition }}</span>
         </div>
         <div class="subagent-stream-title" dir="auto">{{ stream?.goal || t('subagent.noGoal') }}</div>
@@ -209,6 +227,20 @@ onBeforeUnmount(stopElapsedTimer)
         <span v-if="stream" class="subagent-status" :class="`status-${statusKey(stream.status)}`">
           {{ statusText() }}
         </span>
+        <button
+          v-if="stream && isRunning"
+          type="button"
+          class="subagent-stop"
+          :disabled="stopping"
+          :aria-label="t('subagent.stop')"
+          :title="t('subagent.stop')"
+          @click="emit('stop', stream.subagentId)"
+        >
+          <svg viewBox="0 0 24 24" aria-hidden="true">
+            <rect x="6" y="6" width="12" height="12" rx="2" />
+          </svg>
+          <span>{{ stopping ? t('subagent.stopping') : t('subagent.stop') }}</span>
+        </button>
         <button
           type="button"
           class="subagent-close"
@@ -222,6 +254,23 @@ onBeforeUnmount(stopElapsedTimer)
         </button>
       </div>
     </header>
+
+    <div v-if="hasMultipleStreams && streams" class="subagent-switcher" role="tablist" :aria-label="t('subagent.workersTitle')">
+      <button
+        v-for="item in streams"
+        :key="item.subagentId"
+        type="button"
+        role="tab"
+        class="subagent-switcher-pill"
+        :class="{ active: item.subagentId === stream?.subagentId, running: item.status === 'running' }"
+        :aria-selected="item.subagentId === stream?.subagentId"
+        @click="emit('select', item.subagentId)"
+      >
+        <span class="subagent-switcher-dot" :class="`status-${statusKey(item.status)}`" aria-hidden="true" />
+        <span class="subagent-switcher-pos">{{ item.taskIndex + 1 }}/{{ Math.max(1, item.taskCount || 1) }}</span>
+        <span class="subagent-switcher-goal">{{ item.goal || t('subagent.noGoal') }}</span>
+      </button>
+    </div>
 
     <div class="subagent-stream-body">
       <VirtualMessageList
@@ -382,6 +431,111 @@ onBeforeUnmount(stopElapsedTimer)
     color: $error;
     background: rgba(var(--error-rgb), 0.08);
   }
+}
+
+.subagent-stop {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: calc(3px * var(--spacing-scale, 1)) calc(8px * var(--spacing-scale, 1));
+  border: var(--border-width, 1px) solid rgba(var(--error-rgb), 0.35);
+  border-radius: $radius-sm;
+  color: $error;
+  background: rgba(var(--error-rgb), 0.08);
+  font-size: calc(var(--font-size-base, 14px) * 11 / 14);
+  font-weight: 500;
+  cursor: pointer;
+
+  &:hover:not(:disabled),
+  &:focus-visible:not(:disabled) {
+    outline: none;
+    background: rgba(var(--error-rgb), 0.16);
+    border-color: rgba(var(--error-rgb), 0.55);
+  }
+
+  &:disabled {
+    opacity: 0.55;
+    cursor: not-allowed;
+  }
+
+  svg {
+    width: 11px;
+    height: 11px;
+    fill: currentColor;
+  }
+}
+
+.subagent-switcher {
+  flex: 0 0 auto;
+  display: flex;
+  align-items: center;
+  gap: calc(6px * var(--spacing-scale, 1));
+  padding: calc(6px * var(--spacing-scale, 1)) calc(16px * var(--spacing-scale, 1));
+  border-bottom: var(--border-width, 1px) solid $border-color;
+  overflow-x: auto;
+}
+
+.subagent-switcher-pill {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  max-width: 200px;
+  padding: calc(3px * var(--spacing-scale, 1)) calc(8px * var(--spacing-scale, 1));
+  border: var(--border-width, 1px) solid $border-light;
+  border-radius: 999px;
+  background: transparent;
+  color: $text-secondary;
+  font-size: calc(var(--font-size-base, 14px) * 11 / 14);
+  cursor: pointer;
+
+  &:hover,
+  &:focus-visible {
+    outline: none;
+    color: $text-primary;
+    background: rgba(var(--accent-primary-rgb), 0.06);
+  }
+
+  &.active {
+    color: var(--accent-primary);
+    border-color: rgba(var(--accent-primary-rgb), 0.45);
+    background: rgba(var(--accent-primary-rgb), 0.1);
+  }
+}
+
+.subagent-switcher-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  flex: 0 0 auto;
+  background: $text-muted;
+
+  &.status-running {
+    background: var(--accent-primary);
+    animation: subagent-pulse 1.6s ease-in-out infinite;
+  }
+
+  &.status-completed {
+    background: $success;
+  }
+
+  &.status-failed,
+  &.status-cancelled,
+  &.status-interrupted {
+    background: $error;
+  }
+}
+
+.subagent-switcher-pos {
+  flex: 0 0 auto;
+  font-family: var(--font-code, $font-code);
+  color: $text-muted;
+}
+
+.subagent-switcher-goal {
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
 }
 
 .subagent-close {

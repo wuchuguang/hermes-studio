@@ -2680,6 +2680,8 @@ export async function getConversationMessagesPaginated(ctx: any) {
   const timeline = ctx.query.timeline === 'true' && isPersonSession(session.id)
     ? personConversationTimeline(ctx.state.user.id, session.id, { before: ctx.query.before, limit: ctx.query.limit }) : null
   const pageMessages: Array<(typeof result.messages)[number] | NonNullable<typeof timeline>['messages'][number]> = timeline?.messages || result.messages
+  const { enrichPiDispatchStartMessages } = await import('../services/chat-run/pi-task-lifecycle')
+  enrichPiDispatchStartMessages(pageMessages as any[], String(session.profile || profile || 'default'))
   const assistantMessageIds = pageMessages
     .filter((message: any) => String(message.display_role || message.role || '') === 'assistant')
     .map((message: any) => message.id)

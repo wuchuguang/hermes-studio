@@ -615,7 +615,14 @@ const hasToolDetails = computed(
     || toolResultPayload.value.full
   ),
 );
-const isSubagentTool = computed(() => subagentIdFromToolCall(props.message.toolCallId) !== null);
+const subagentId = computed(() => subagentIdFromToolCall(props.message.toolCallId));
+const isSubagentTool = computed(() => subagentId.value !== null);
+const isStoppingThisSubagent = computed(() => {
+  const sid = chatStore.activeSessionId;
+  const subId = subagentId.value;
+  if (!sid || !subId) return false;
+  return chatStore.isStoppingSubagent(sid, subId);
+});
 const hasInlineToolDetails = computed(() => hasToolDetails.value && !isSubagentTool.value);
 
 interface PatchToolSummary {
@@ -808,6 +815,13 @@ function handleToolLineClick() {
     return;
   }
   if (hasInlineToolDetails.value) toolExpanded.value = !toolExpanded.value;
+}
+
+async function handleStopSubagent() {
+  const sid = chatStore.activeSessionId;
+  const subId = subagentId.value;
+  if (!sid || !subId) return;
+  await chatStore.stopSubagent(sid, subId);
 }
 
 async function openAssistantWorkspaceChangeFile(
@@ -1111,6 +1125,19 @@ onBeforeUnmount(() => {
           v-if="message.toolStatus === 'running'"
           class="tool-spinner"
         ></span>
+        <button
+          v-if="isSubagentTool && message.toolStatus === 'running'"
+          type="button"
+          class="tool-stop-btn"
+          :disabled="isStoppingThisSubagent"
+          :aria-label="t('subagent.stop')"
+          :title="t('subagent.stop')"
+          @click.stop="handleStopSubagent"
+        >
+          <svg viewBox="0 0 24 24" width="10" height="10" aria-hidden="true">
+            <rect x="6" y="6" width="12" height="12" rx="2" fill="currentColor" />
+          </svg>
+        </button>
         <svg
           v-if="message.toolStatus === 'done'"
           class="tool-status-icon tool-success-icon"
@@ -2101,6 +2128,33 @@ onBeforeUnmount(() => {
     text-overflow: ellipsis;
     white-space: nowrap;
     max-width: min(400px, 100%);
+  }
+
+  .tool-stop-btn {
+    flex: 0 0 auto;
+    display: inline-flex;
+    align-items: center;
+    justify-content: center;
+    width: 18px;
+    height: 18px;
+    padding: 0;
+    border: var(--border-width, 1px) solid rgba(var(--error-rgb), 0.35);
+    border-radius: $radius-sm;
+    background: rgba(var(--error-rgb), 0.08);
+    color: $error;
+    cursor: pointer;
+
+    &:hover:not(:disabled),
+    &:focus-visible:not(:disabled) {
+      outline: none;
+      background: rgba(var(--error-rgb), 0.18);
+      border-color: rgba(var(--error-rgb), 0.55);
+    }
+
+    &:disabled {
+      opacity: 0.5;
+      cursor: not-allowed;
+    }
   }
 
   .tool-patch-preview {

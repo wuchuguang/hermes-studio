@@ -44,6 +44,7 @@ from bridge_runtime import (
     _title_user_message,
     _tool_names_from_definitions,
 )
+from pi_tasks_bridge import PiTasksBridge, is_pi_subagent_id
 
 CLARIFY_TIMEOUT_SECONDS = 300
 
@@ -216,6 +217,7 @@ class AgentPool:
         self._mcp_generation = 0
         self._pending_mcp_refresh: Callable[[], None] | None = None
         self._retired_mcp_tools: set[str] = set()
+        self._pi_tasks = PiTasksBridge(_hermes_home)
 
     def schedule_mcp_refresh(self, refresh: Callable[[], None]) -> bool:
         with self._lock:
@@ -1177,13 +1179,20 @@ class AgentPool:
             task = {
                 **previous,
                 "subagent_id": subagent_id,
+                "runtime": payload.get("runtime") or previous.get("runtime"),
+                "pi_task_id": payload.get("pi_task_id") or previous.get("pi_task_id"),
+                "repo": payload.get("repo") or previous.get("repo"),
                 "parent_id": payload.get("parent_id"),
                 "depth": payload.get("depth"),
                 "task_index": payload.get("task_index"),
                 "task_count": payload.get("task_count"),
-                "goal": payload.get("goal"),
-                "model": payload.get("model"),
+                "goal": payload.get("goal") or previous.get("goal"),
+                "model": payload.get("model") or previous.get("model"),
                 "tool_count": payload.get("tool_count", previous.get("tool_count", 0)),
+                "api_calls": payload.get("api_calls", previous.get("api_calls")),
+                "input_tokens": payload.get("input_tokens", previous.get("input_tokens")),
+                "output_tokens": payload.get("output_tokens", previous.get("output_tokens")),
+                "cost_usd": payload.get("cost_usd", previous.get("cost_usd")),
                 "last_event": event_name,
                 "last_tool": payload.get("tool_name") or previous.get("last_tool"),
                 "preview": payload.get("text") or payload.get("summary") or previous.get("preview"),
@@ -1222,6 +1231,34 @@ class AgentPool:
                 for session_id in (recover_session_ids or [])
                 if str(session_id).strip()
             )
+
+        pi_events_by_session: dict[str, list[dict[str, Any]]] = {}
+        pi_notifications: list[dict[str, Any]] = []
+        try:
+            pi_events_by_session, pi_notifications = self._pi_tasks.poll(
+                loaded_session_ids,
+                force_scan=bool(recover_session_ids),
+            )
+        except Exception as exc:
+            print(
+                f"[hermes_bridge] 轮询 pi 后台任务失败，原因: {exc}",
+                file=sys.stderr,
+                flush=True,
+            )
+
+        unloaded_pi_sessions: dict[str, list[dict[str, Any]]] = {}
+        for sid, pi_events in pi_events_by_session.items():
+            if not sid:
+                continue
+            with self._lock:
+                has_session = sid in self._sessions
+            if has_session:
+                for ev in pi_events:
+                    self._append_event(sid, ev)
+            else:
+                unloaded_pi_sessions[sid] = pi_events
+
+        with self._lock:
             session_payloads = []
             for session in self._sessions.values():
                 events = list(session.background_events)
@@ -1235,7 +1272,31 @@ class AgentPool:
                         "running_count": sum(1 for task in tasks if task.get("status") == "running"),
                     })
 
-        notifications: list[dict[str, Any]] = []
+        for sid, pi_events in unloaded_pi_sessions.items():
+            latest_tasks: dict[str, dict[str, Any]] = {}
+            for ev in pi_events:
+                sub_id = str(ev.get("subagent_id") or "").strip()
+                if not sub_id:
+                    continue
+                prev = latest_tasks.get(sub_id, {})
+                ev_name = str(ev.get("event") or "")
+                latest_tasks[sub_id] = {
+                    **prev,
+                    **ev,
+                    "last_event": ev_name,
+                    "last_tool": ev.get("tool_name") or prev.get("last_tool"),
+                    "preview": ev.get("text") or ev.get("summary") or prev.get("preview"),
+                    "updated_at": ev.get("timestamp") or time.time(),
+                }
+            tasks_list = list(latest_tasks.values())
+            session_payloads.append({
+                "session_id": sid,
+                "events": _jsonable(pi_events),
+                "tasks": _jsonable(tasks_list),
+                "running_count": sum(1 for task in tasks_list if task.get("status") == "running"),
+            })
+
+        notifications: list[dict[str, Any]] = list(_jsonable(pi_notifications))
         pending_notification_count = 0
         if loaded_session_ids:
             try:
@@ -1310,6 +1371,9 @@ class AgentPool:
         }
 
     def complete_background_notification(self, delegation_id: str, claim_id: str) -> dict[str, Any]:
+        if is_pi_subagent_id(delegation_id):
+            completed = self._pi_tasks.complete_notification(delegation_id, claim_id)
+            return {"delegation_id": delegation_id, "completed": bool(completed)}
         from tools.async_delegation import complete_completion_delivery
 
         completed = complete_completion_delivery(delegation_id, claim_id)
@@ -1318,6 +1382,9 @@ class AgentPool:
         return {"delegation_id": delegation_id, "completed": bool(completed)}
 
     def release_background_notification(self, delegation_id: str, claim_id: str) -> dict[str, Any]:
+        if is_pi_subagent_id(delegation_id):
+            released = self._pi_tasks.release_notification(delegation_id, claim_id)
+            return {"delegation_id": delegation_id, "released": bool(released)}
         from tools.async_delegation import release_completion_delivery
 
         released = release_completion_delivery(delegation_id, claim_id)
@@ -1393,8 +1460,43 @@ class AgentPool:
                 "result": _jsonable(function_result) if function_result is not None else None,
                 "result_preview": str(function_result)[:500] if function_result else None,
             })
+            self._observe_pi_dispatch_tool(session_id, str(function_name or ""), function_result)
 
         return callback
+
+    def _observe_pi_dispatch_tool(self, session_id: str, tool_name: str, function_result: Any) -> None:
+        if tool_name not in {"pi_dispatch_start", "pi_dispatch_steer", "pi_dispatch_stop"}:
+            return
+        payload = None
+        if isinstance(function_result, dict):
+            payload = function_result
+        elif isinstance(function_result, str) and function_result.strip().startswith("{"):
+            try:
+                parsed = json.loads(function_result)
+                if isinstance(parsed, dict):
+                    payload = parsed
+            except Exception:
+                payload = None
+        if not payload or payload.get("ok") is not True:
+            return
+        task_id = str(payload.get("id") or "").strip()
+        if not task_id:
+            return
+        try:
+            if tool_name in {"pi_dispatch_start", "pi_dispatch_steer"}:
+                events = self._pi_tasks.register_task(session_id, task_id, meta_hint=payload)
+                for ev in events:
+                    self._append_event(session_id, ev)
+            elif tool_name == "pi_dispatch_stop":
+                events_by_session, _ = self._pi_tasks.poll({session_id}, force_scan=True)
+                for ev in events_by_session.get(session_id, []):
+                    self._append_event(session_id, ev)
+        except Exception as exc:
+            print(
+                f"[hermes_bridge] 同步 pi 工具事件失败，会话 {session_id}，工具 {tool_name}，任务 {task_id}，原因: {exc}",
+                file=sys.stderr,
+                flush=True,
+            )
 
     def _tool_progress_callback(self, session_id: str):
         def callback(event_type, function_name=None, preview=None, function_args=None, **kwargs):
@@ -2342,6 +2444,11 @@ class AgentPool:
     def has_active_background_for_session(self, session_id: str) -> bool:
         """Return whether a session still owns running background work."""
         try:
+            if self._pi_tasks.has_active_for_session(session_id):
+                return True
+        except Exception:
+            pass
+        try:
             from tools.async_delegation import list_async_delegations
 
             for record in list_async_delegations():
@@ -2437,6 +2544,12 @@ class AgentPool:
             session_id,
             "user_interrupt",
         )
+        pi_stopped_ids, pi_stop_events = self._pi_tasks.stop_session_tasks(session_id)
+        if pi_stopped_ids:
+            background_delegation_ids.extend(pi_stopped_ids)
+            background_interrupted += len(pi_stopped_ids)
+            for ev in pi_stop_events:
+                self._append_event(session_id, ev)
         self._settle_interrupted_background_tasks(session_id)
         if not hasattr(session.agent, "interrupt"):
             raise RuntimeError("agent does not support interrupt")
@@ -2460,6 +2573,60 @@ class AgentPool:
             "synced": synced,
             "background_interrupted": background_interrupted,
             "background_delegation_ids": background_delegation_ids,
+        }
+
+    def stop_subagent(self, session_id: str, subagent_id: str, force: bool = False) -> dict[str, Any]:
+        """停止指定的后台子任务（支持 pi 工人及 Hermes 后台委托）。"""
+        clean_subagent = str(subagent_id or "").strip()
+        if not clean_subagent:
+            raise ValueError("subagent_id is required")
+
+        if is_pi_subagent_id(clean_subagent):
+            info, events = self._pi_tasks.stop_task(clean_subagent, force=force)
+            target_session = session_id or str(info.get("session_id") or "")
+            if target_session:
+                for ev in events:
+                    self._append_event(target_session, ev)
+            return {
+                **info,
+                "runtime": "pi",
+                "events": _jsonable(events),
+            }
+
+        interrupted = 0
+        try:
+            from tools.async_delegation import interrupt_delegation
+            interrupted = int(bool(interrupt_delegation(clean_subagent, reason="user_stop_subagent")))
+        except Exception:
+            if session_id:
+                interrupted = self._interrupt_background_for_session(session_id, "user_stop_subagent")
+
+        emitted: list[dict[str, Any]] = []
+        with self._lock:
+            session = self._sessions.get(session_id) if session_id else None
+            if session is not None:
+                task = session.background_tasks.get(clean_subagent)
+                if task and str(task.get("status") or "").lower() == "running":
+                    timestamp = time.time()
+                    event = {
+                        **task,
+                        "event": "subagent.complete",
+                        "subagent_id": clean_subagent,
+                        "tool_name": task.get("last_tool"),
+                        "status": "interrupted",
+                        "timestamp": timestamp,
+                        "completed_at": timestamp,
+                    }
+                    recorded = self._record_background_event(session, event)
+                    session.background_events.append(_jsonable(recorded))
+                    emitted.append(_jsonable(recorded))
+        return {
+            "subagent_id": clean_subagent,
+            "session_id": session_id,
+            "runtime": "hermes",
+            "stopped": bool(interrupted or emitted),
+            "interrupted": interrupted,
+            "events": emitted,
         }
 
     def _cancel_pending_approvals_for_generation(self, session_id: str, run_id: str) -> int:

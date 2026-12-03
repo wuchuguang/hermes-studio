@@ -86,10 +86,53 @@ export async function handleAbort(
       }
     }
   }
+  const hasActiveBridgeBackground = !isCodingAgentRun && Boolean(
+    Object.values(state?.backgroundTasks || {}).some(task => String(task.status || '').toLowerCase() === 'running')
+    || Object.values(state?.backgroundDelegations || {}).some(item => item.status === 'running' || item.status === 'delivering'),
+  )
   if (
     (!state?.isWorking && !hasCodingAgentRun && !hasEkkoBackgroundTasks) ||
     (state && !isCodingAgentRun && !state.runId && !state.abortController)
   ) {
+    if (state && hasActiveBridgeBackground) {
+      const profile = state.profile || getSession(sessionId)?.profile || 'default'
+      logger.info({ sessionId, profile }, '[chat-run-socket][abort] 仅存在后台子任务，正在中断后台任务')
+      try {
+        const interruptResult = await bridge.interrupt?.(sessionId, 'Aborted by user', profile)
+        const interruptedDelegationIds = Array.isArray(interruptResult?.background_delegation_ids)
+          ? interruptResult.background_delegation_ids.map((value: unknown) => String(value || '').trim()).filter(Boolean)
+          : Object.keys(state.backgroundDelegations || {})
+        for (const delegationId of interruptedDelegationIds) {
+          state.backgroundDelegations = state.backgroundDelegations || {}
+          const previous = state.backgroundDelegations[delegationId]
+          state.backgroundDelegations[delegationId] = {
+            ...previous,
+            delegationId,
+            status: 'interrupted',
+            profile: previous?.profile || profile,
+            updatedAt: Date.now(),
+          }
+          emitToSession(nsp, socket, sessionId, 'delegation.updated', {
+            event: 'delegation.updated',
+            delegation_id: delegationId,
+            status: 'interrupted',
+            delivery_status: 'cancelled',
+            background_pending: 0,
+          })
+        }
+        for (const task of settleInterruptedBackgroundTasks(state)) {
+          emitToSession(nsp, socket, sessionId, 'subagent.complete', task)
+        }
+      } catch (err) {
+        logger.warn(err, '[chat-run-socket][abort] 中断会话 %s 的后台子任务失败', sessionId)
+      }
+      emitToSession(nsp, socket, sessionId, 'abort.completed', {
+        event: 'abort.completed',
+        synced: true,
+        background_pending: 0,
+      })
+      return
+    }
     logger.info({ sessionId }, '[chat-run-socket][abort] ignored: no active run')
     if (state) {
       if (state.queueInsertion) {

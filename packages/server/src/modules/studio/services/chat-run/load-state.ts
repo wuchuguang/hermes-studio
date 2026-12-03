@@ -13,11 +13,70 @@ import { estimateSessionContextTokens } from './context-usage'
 import { getSessionContextUsageEstimate } from '../../repositories/session-context-usage'
 import type { ChatRunSource, SessionState } from './types'
 import { historySessionSource, isBuiltinEkkoAgent } from '../../contracts/history-source'
+import { enrichPiDispatchStartMessages, resolvePiTaskLifecycleStatus } from './pi-task-lifecycle'
 
-function restoreBackgroundDelegations(messages: any[]): SessionState['backgroundDelegations'] {
+function restoreBackgroundDelegations(
+  messages: any[],
+  profile = 'default',
+): SessionState['backgroundDelegations'] {
   const delegations: NonNullable<SessionState['backgroundDelegations']> = {}
+  const settledPiTaskStatus = new Map<string, 'completed' | 'interrupted' | 'failed'>()
   for (const message of messages) {
-    if (message.role !== 'tool' || message.tool_name !== 'delegate_task') continue
+    if (message.role !== 'tool') continue
+    if (message.tool_name !== 'pi_dispatch_collect' && message.tool_name !== 'pi_dispatch_stop') continue
+    try {
+      const payload = JSON.parse(String(message.content || '')) as Record<string, unknown>
+      const taskId = String(payload.id || '').trim()
+      if (payload.ok === true && taskId) {
+        settledPiTaskStatus.set(`pi:${taskId}`, message.tool_name === 'pi_dispatch_stop' ? 'interrupted' : 'completed')
+      }
+    } catch {
+      // ignore malformed tool output
+    }
+  }
+  for (const message of messages) {
+    if (message.role !== 'tool') continue
+    if (message.tool_name === 'pi_dispatch_start') {
+      try {
+        const payload = JSON.parse(String(message.content || '')) as Record<string, unknown>
+        const taskId = String(payload.id || '').trim()
+        if (payload.ok !== true || !taskId) continue
+        const delegationId = String(payload.subagent_id || '').trim() || `pi:${taskId}`
+        let status: 'running' | 'completed' | 'failed' | 'interrupted' =
+          settledPiTaskStatus.get(delegationId) || resolvePiTaskLifecycleStatus(taskId, profile)
+        if (message.display_content) {
+          const display = JSON.parse(String(message.display_content)) as Record<string, unknown>
+          const displayStatus = String(display.status || display.lifecycle_status || '').toLowerCase()
+          if (displayStatus === 'completed') status = 'completed'
+          else if (displayStatus === 'failed' || displayStatus === 'error') status = 'failed'
+          else if (displayStatus === 'interrupted' || displayStatus === 'cancelled' || displayStatus === 'stopped') status = 'interrupted'
+          else if (displayStatus === 'running') status = resolvePiTaskLifecycleStatus(taskId, profile)
+        }
+        if (status === 'running') {
+          status = resolvePiTaskLifecycleStatus(taskId, profile)
+        }
+        delegations[delegationId] = {
+          delegationId,
+          status,
+          updatedAt: Number(message.timestamp || 0) * 1000 || Date.now(),
+          toolCallId: String(message.tool_call_id || '').trim() || undefined,
+          messageId: message.id,
+          dispatchPayload: {
+            ...payload,
+            runtime: 'pi',
+            mode: 'background',
+            delegation_id: delegationId,
+            subagent_id: delegationId,
+            pi_task_id: taskId,
+            status,
+          },
+        }
+      } catch {
+        // Non-JSON pi_dispatch_start results are ignored.
+      }
+      continue
+    }
+    if (message.tool_name !== 'delegate_task') continue
     try {
       const payload = JSON.parse(String(message.content || '')) as Record<string, unknown>
       const delegationId = String(payload.delegation_id || '').trim()
@@ -153,6 +212,7 @@ const readSessionStateFromDbAsync = async (sid: string): Promise<SessionState> =
     }
 
     logger.info('[chat-run-socket] loaded session %s from DB (%d messages)', sid, messages.length)
+    enrichPiDispatchStartMessages(messages, stateDbProfile)
     return {
       messages,
       messageTotal: actualDetail?.total || messages.length,
@@ -168,7 +228,7 @@ const readSessionStateFromDbAsync = async (sid: string): Promise<SessionState> =
       cacheWriteTokens: totals.cacheWriteTokens || 0,
       contextTokens,
       queue: [],
-      backgroundDelegations: restoreBackgroundDelegations(messages),
+      backgroundDelegations: restoreBackgroundDelegations(messages, stateDbProfile),
     }
   } catch (err) {
     logger.warn(err, '[chat-run-socket] failed to load session %s from DB', sid)

@@ -199,6 +199,13 @@ class BridgeServer:
         if action == "interrupt":
             return self.pool.interrupt(str(req.get("session_id") or ""), req.get("message"))
 
+        if action == "stop_subagent":
+            session_id = str(req.get("session_id") or "").strip()
+            subagent_id = str(req.get("subagent_id") or "").strip()
+            if not subagent_id:
+                raise ValueError("subagent_id is required")
+            return self.pool.stop_subagent(session_id, subagent_id, force=bool(req.get("force")))
+
         if action == "request_boundary_interrupt":
             return self.pool.request_boundary_interrupt(
                 str(req.get("session_id") or ""),

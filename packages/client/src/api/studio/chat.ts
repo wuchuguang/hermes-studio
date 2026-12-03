@@ -116,6 +116,8 @@ export interface RunEvent {
   autonomous?: boolean
   delegation_id?: string
   subagent_id?: string
+  pi_task_id?: string
+  repo?: string
   task_index?: number
   task_count?: number
   goal?: string
@@ -1337,4 +1339,56 @@ export function startRunViaSocket(
       }
     },
   }
+}
+
+export interface StopSubagentResult {
+  ok: boolean
+  stopped?: boolean
+  status?: string
+  error?: string
+}
+
+export function stopSubagentRun(
+  sessionId: string,
+  subagentId: string,
+  options?: {
+    profile?: string | null
+    force?: boolean
+    transport?: ChatRunTransport
+  },
+): Promise<StopSubagentResult> {
+  const sid = String(sessionId || '').trim()
+  const subId = String(subagentId || '').trim()
+  if (!sid || !subId) {
+    return Promise.resolve({ ok: false, error: 'missing session_id or subagent_id' })
+  }
+  const transport = options?.transport ?? 'chat-run'
+  const socket = getChatRunSocket(transport) || connectChatRun(options?.profile ?? undefined, transport)
+  return new Promise<StopSubagentResult>((resolve) => {
+    let settled = false
+    const timer = setTimeout(() => {
+      if (settled) return
+      settled = true
+      resolve({ ok: false, error: 'subagent.stop timed out' })
+    }, 10_000)
+
+    socket.emit(
+      'subagent.stop',
+      {
+        session_id: sid,
+        subagent_id: subId,
+        force: Boolean(options?.force),
+      },
+      (ack?: StopSubagentResult) => {
+        if (settled) return
+        settled = true
+        clearTimeout(timer)
+        if (ack && typeof ack === 'object') {
+          resolve(ack)
+        } else {
+          resolve({ ok: false, error: 'invalid stop acknowledgement' })
+        }
+      },
+    )
+  })
 }

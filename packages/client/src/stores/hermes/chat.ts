@@ -9,7 +9,7 @@ import { normalizeRunUsage, type RunUsageSummary } from '@/utils/run-usage'
 import { mergeTaskPlanMessages, type TaskPlanSnapshot } from '@/utils/task-plan'
 import { applyPersonTimelinePage, applyPersonFlowUpdate, preservePersonTimelineWindow } from '@/utils/person-timeline'
 import type { PendingInboxEvent } from '@/api/studio/pending-inbox'
-import { startRunViaSocket, onUnobservedRunStarted, resumeSession, registerSessionHandlers, unregisterSessionHandlers, getChatRunSocket, onChatRunReconnect, respondToolApproval, onPeerUserMessage, onPersonUpdated, onSessionCommand, onSessionTitleUpdated, onSessionWorkspaceUpdated, onSessionSettingsUpdated, onRunUsageUpdated, respondClarify, onSessionRunExternalChange, type ChatRunTransport, type RunEvent, type ResumeSessionPayload, type StartRunRequest, type ContentBlock as ContentBlockImport } from '@/api/studio/chat'
+import { startRunViaSocket, onUnobservedRunStarted, resumeSession, registerSessionHandlers, unregisterSessionHandlers, getChatRunSocket, onChatRunReconnect, respondToolApproval, onPeerUserMessage, onPersonUpdated, onSessionCommand, onSessionTitleUpdated, onSessionWorkspaceUpdated, onSessionSettingsUpdated, onRunUsageUpdated, respondClarify, onSessionRunExternalChange, stopSubagentRun, type ChatRunTransport, type RunEvent, type ResumeSessionPayload, type StartRunRequest, type ContentBlock as ContentBlockImport } from '@/api/studio/chat'
 import { archiveSession as archiveSessionApi, cancelSessionRun, deleteSession as deleteSessionApi, fetchSessionMessagesPage, fetchSessions, fetchWorkspaceRunChangeFile, setSessionModel, setSessionPermissionMode as persistSessionPermissionMode, setSessionPushEnabled as persistSessionPushEnabled, setSessionReasoningEffort as persistSessionReasoningEffort, type HermesMessage, type SessionSummary, type WorkspaceRunChangeFileDetail, type WorkspaceRunChangeSummary } from '@/api/studio/sessions'
 import type { AgentPermissionMode } from '@/api/studio/agents'
 import { getActiveProfileName } from '@/api/client'
@@ -155,6 +155,9 @@ export interface SubagentStreamEntry {
 export interface SubagentStream {
   sessionId: string
   subagentId: string
+  runtime?: string
+  piTaskId?: string
+  repo?: string
   taskIndex: number
   taskCount: number
   goal?: string
@@ -170,6 +173,7 @@ export interface SubagentStream {
   outputTokens?: number
   costUsd?: number
   summary?: string
+  activeProgress?: string
   lastBackgroundSeq?: number
   entries: SubagentStreamEntry[]
 }
@@ -186,8 +190,15 @@ function subagentEventTimestamp(value: unknown): number {
 
 function subagentStatus(value: unknown, fallback: SubagentStreamStatus = 'running'): SubagentStreamStatus {
   const status = String(value || '').trim().toLowerCase()
-  if (status === 'completed' || status === 'failed' || status === 'error' || status === 'cancelled' || status === 'interrupted') {
-    return status
+  if (
+    status === 'running'
+    || status === 'completed'
+    || status === 'failed'
+    || status === 'error'
+    || status === 'cancelled'
+    || status === 'interrupted'
+  ) {
+    return status === 'error' || status === 'cancelled' ? (status === 'error' ? 'failed' : 'interrupted') : status
   }
   return fallback
 }
@@ -263,6 +274,11 @@ export function reduceSubagentStream(
 
   const incomingTaskIndex = Number((evt as any).task_index)
   const incomingTaskCount = Number((evt as any).task_count)
+  const runtime = String((evt as any).runtime || '').trim()
+    || (subagentId.startsWith('pi:') ? 'pi' : '')
+  const piTaskId = String((evt as any).pi_task_id || '').trim()
+    || (subagentId.startsWith('pi:') ? subagentId.slice(3) : '')
+  const repo = String((evt as any).repo || '').trim()
   const goal = String((evt as any).goal || '').trim()
   const model = String((evt as any).model || '').trim()
   const summary = String((evt as any).summary || '').trim()
@@ -369,9 +385,21 @@ export function reduceSubagentStream(
     else entries.push(terminalEntry)
   }
 
+  let nextActiveProgress = current?.activeProgress
+  if (isTerminal) {
+    nextActiveProgress = undefined
+  } else if (eventName === 'subagent.progress' && text) {
+    nextActiveProgress = toolName ? `${toolName} · ${text}` : text
+  } else if (eventName === 'subagent.tool') {
+    nextActiveProgress = toolName ? (text ? `${toolName} · ${text}` : toolName) : (text || current?.activeProgress)
+  }
+
   return {
     sessionId,
     subagentId,
+    runtime: runtime || current?.runtime,
+    piTaskId: piTaskId || current?.piTaskId,
+    repo: repo || current?.repo,
     taskIndex: Number.isFinite(incomingTaskIndex) ? incomingTaskIndex : current?.taskIndex || 0,
     taskCount: Number.isFinite(incomingTaskCount) && incomingTaskCount > 0 ? incomingTaskCount : current?.taskCount || 1,
     goal: goal || current?.goal,
@@ -387,6 +415,7 @@ export function reduceSubagentStream(
     outputTokens: Number.isFinite(outputTokens) ? outputTokens : current?.outputTokens,
     costUsd: Number.isFinite(costUsd) ? costUsd : current?.costUsd,
     summary: summary || current?.summary,
+    activeProgress: nextActiveProgress,
     lastBackgroundSeq: Number.isFinite(backgroundSequence) ? backgroundSequence : current?.lastBackgroundSeq,
     entries: trimSubagentEntries(entries),
   }
@@ -745,6 +774,37 @@ function isBackgroundDelegateToolPayload(toolName: unknown, payload: unknown): b
   return runtimeObjectPayload(payload)?.mode === 'background'
 }
 
+function parsePiDispatchPayload(
+  toolName: unknown,
+  payload: unknown,
+  toolArgs?: unknown,
+): Record<string, unknown> | null {
+  if (String(toolName || '') !== 'pi_dispatch_start') return null
+  const data = runtimeObjectPayload(payload)
+  if (!data) return null
+  if (data.ok === false) return null
+  const rawSubagentId = String(data.subagent_id || '').trim()
+  const piTaskId = String(data.pi_task_id || data.id || '').trim()
+    || (rawSubagentId.startsWith('pi:') ? rawSubagentId.slice(3) : '')
+  const subagentId = rawSubagentId || (piTaskId ? `pi:${piTaskId}` : '')
+  if (!subagentId) return null
+  const args = runtimeObjectPayload(toolArgs)
+  const repo = String(data.repo || args?.repo || '').trim()
+  const rawGoal = String(data.goal || args?.goal || '').trim()
+  const fallbackTask = String(args?.task || '').split('\n').map(line => line.replace(/^#+\s*/, '').trim()).find(Boolean) || ''
+  const goal = rawGoal || fallbackTask.slice(0, 120) || (repo ? repo.split(/[\\/]/).filter(Boolean).pop() || piTaskId : piTaskId)
+  return {
+    ...data,
+    runtime: 'pi',
+    mode: 'background',
+    subagent_id: subagentId,
+    pi_task_id: piTaskId || undefined,
+    repo: repo || undefined,
+    goal,
+    model: String(data.model || args?.model || '').trim() || undefined,
+  }
+}
+
 const HERMES_BACKGROUND_DELEGATE_ANCHOR_PREFIX = 'background-delegate:'
 
 function backgroundDelegateTaskDescriptors(
@@ -1000,6 +1060,11 @@ function mapHermesMessages(msgs: HermesMessage[], taskPlans: unknown[] = [], pre
       const toolReasoning = getToolMetadata(toolReasoningMap, msg, tcId) || placeholder?.reasoning
       const moaPayload = parsePersistedMoaToolPayload(toolName, (msg as any).content)
       const backgroundDelegate = isBackgroundDelegateToolPayload(toolName, (msg as any).content)
+      const piDispatchPayload = parsePiDispatchPayload(
+        toolName,
+        msg.display_content ?? (msg as any).content,
+        toolArgs,
+      )
       const delegatePayload = toolName === 'delegate_task'
         ? runtimeObjectPayload(msg.display_content) || runtimeObjectPayload((msg as any).content)
         : null
@@ -1020,6 +1085,46 @@ function mapHermesMessages(msgs: HermesMessage[], taskPlans: unknown[] = [], pre
       // may reuse raw ids such as `item_2` on every resumed turn.
       if (placeholderIdx !== -1) {
         result.splice(placeholderIdx, 1)
+      }
+      if (piDispatchPayload) {
+        const subagentId = String(piDispatchPayload.subagent_id || '').trim()
+        if (subagentId) {
+          // start() 与未对账的 display_content 常带 status:"running"；历史回放只信
+          // 服务端按磁盘 meta+pid 写入的 lifecycle_status，缺省视为已结束。
+          const displayPayload = runtimeObjectPayload(msg.display_content)
+          const lifecycleRaw = displayPayload?.lifecycle_status ?? piDispatchPayload.lifecycle_status
+          const status = lifecycleRaw != null && String(lifecycleRaw).trim() !== ''
+            ? subagentStatus(lifecycleRaw, 'completed')
+            : 'completed'
+          const taskIndex = Number(piDispatchPayload.task_index ?? 0)
+          const taskCount = Math.max(1, Number(piDispatchPayload.task_count ?? 1) || 1)
+          const goal = String(piDispatchPayload.goal || '').trim()
+          const summary = String(piDispatchPayload.summary || piDispatchPayload.output || '').trim()
+          const label = `${Number.isFinite(taskIndex) ? taskIndex + 1 : 1}/${taskCount}`
+          const nextPayload = {
+            ...piDispatchPayload,
+            ...(displayPayload || {}),
+            status,
+            lifecycle_status: status,
+          }
+          result.push({
+            id: `${String(msg.id)}:pi`,
+            role: 'tool',
+            content: '',
+            timestamp: Math.round(msg.timestamp * 1000),
+            toolName: 'pi',
+            toolCallId: `subagent:${subagentId}`,
+            toolArgs,
+            toolPreview: `${label}${summary ? ` · ${summary}` : goal ? ` · ${goal}` : ''}`.slice(0, 220),
+            toolResult: nextPayload,
+            reasoning: toolReasoning,
+            toolStatus: status === 'running' ? 'running' : status === 'completed' ? 'done' : 'error',
+            finishReason: readFinishReason(msg),
+            runMarker: readRunMarker(msg),
+            storedMessageId: Number(msg.id),
+          })
+          continue
+        }
       }
       if (delegatePayload?.runtime === 'ekko') {
         const subagentId = String(delegatePayload.subagent_id || '').trim()
@@ -1386,6 +1491,11 @@ function createChatState(scopedSessionId?: string) {
   const externallyRunning = ref<Set<string>>(new Set())
   function setSessionExternallyRunning(sessionId: string, running: boolean) {
     if (externallyRunning.value.has(sessionId) === running) return
+    // Externally-started runs (desktop/CLI/another tab) never arrive with a
+    // runStartedAt, so pin one at first sight or the timer restarts on every
+    // session switch.
+    if (running && !runStartedAt.value.has(sessionId)) setRunStartedAt(sessionId, Date.now())
+    if (!running) clearRunStartedAt(sessionId)
     const next = new Set(externallyRunning.value)
     if (running) next.add(sessionId)
     else next.delete(sessionId)
@@ -1466,6 +1576,7 @@ function createChatState(scopedSessionId?: string) {
   const completedUnreadSessions = ref<Set<string>>(new Set())
   /** UI-only live streams for Hermes background subagents. Never sent into parent context. */
   const subagentStreams = ref<Map<string, SubagentStream>>(new Map())
+  const stoppingSubagentIds = ref<Set<string>>(new Set())
   const storedSessionProfileFilter = getItemBestEffort(SESSION_PROFILE_FILTER_STORAGE_KEY)?.trim()
   const sessionProfileFilter = ref<string | null>(
     storedSessionProfileFilter && storedSessionProfileFilter !== '__all__'
@@ -1502,7 +1613,7 @@ function createChatState(scopedSessionId?: string) {
     setBackgroundPending(sessionId, data.backgroundPending)
     const startedAt = Number(data?.runStartedAt) || 0
     if (data?.isWorking && startedAt > 0) setRunStartedAt(sessionId, startedAt)
-    else clearRunStartedAt(sessionId)
+    else if (!externallyRunning.value.has(sessionId)) clearRunStartedAt(sessionId)
   }
   const queueLengths = ref<Map<string, number>>(new Map())
   /** sessionId → queued user messages not yet visible in the transcript */
@@ -2388,10 +2499,25 @@ function createChatState(scopedSessionId?: string) {
           if (Array.isArray(data.backgroundTasks)) {
             for (const task of data.backgroundTasks) {
               const lastEvent = String(task.last_event || '')
-              const status = String(task.status || '')
+              const rawStatus = String(task.status || '')
+              const subagentId = String(task.subagent_id || '').trim()
+              const isPi = String(task.runtime || '') === 'pi' || subagentId.startsWith('pi:')
+              // 刷新 resume 快照里的 Pi running 可能来自旧 bridge 内存；以消息侧对账结果为准。
+              // 若同 session 消息已映射为非 running，则不要用 snapshot 重新点亮工人栏。
+              if (isPi && rawStatus === 'running') {
+                const toolMsg = getSessionMsgs(sessionId).find(m =>
+                  m.role === 'tool' && m.toolCallId === `subagent:${subagentId}`,
+                )
+                const mapped = runtimeObjectPayload(toolMsg?.toolResult)
+                const mappedStatus = subagentStatus(
+                  mapped?.lifecycle_status ?? mapped?.status,
+                  'completed',
+                )
+                if (mappedStatus !== 'running') continue
+              }
               const event = lastEvent.startsWith('subagent.')
                 ? lastEvent
-                : status === 'running' ? 'subagent.progress' : 'subagent.complete'
+                : rawStatus === 'running' ? 'subagent.progress' : 'subagent.complete'
               handleSubagentEvent(sessionId, {
                 ...task,
                 event,
@@ -2405,6 +2531,8 @@ function createChatState(scopedSessionId?: string) {
               } as RunEvent)
             }
           }
+          // 事件回放 / backgroundTasks 可能把已结束的 Pi 再次标成 running；按消息对账收口。
+          restorePersistedSubagentStreams(sessionId)
           resolve()
         }, activeSession.value?.profile, runtimeTransport())
       })
@@ -2830,6 +2958,35 @@ function createChatState(scopedSessionId?: string) {
       )
       return
     }
+    const piDispatchPayload = parsePiDispatchPayload(toolName, output, existing?.toolArgs)
+    if (piDispatchPayload) {
+      const session = sessions.value.find(item => item.id === sessionId)
+      if (session && existing) session.messages = session.messages.filter(message => message !== existing)
+      const subagentId = String(piDispatchPayload.subagent_id || '').trim()
+      if (subagentId) {
+        const streamKey = `${sessionId}:${subagentId}`
+        const lifecycle = subagentStatus(
+          piDispatchPayload.lifecycle_status || piDispatchPayload.status,
+          'completed',
+        )
+        if (!subagentStreams.value.has(streamKey) && lifecycle === 'running') {
+          handleSubagentEvent(sessionId, {
+            event: 'subagent.start',
+            session_id: sessionId,
+            subagent_id: subagentId,
+            runtime: 'pi',
+            pi_task_id: String(piDispatchPayload.pi_task_id || '') || undefined,
+            repo: String(piDispatchPayload.repo || '') || undefined,
+            goal: String(piDispatchPayload.goal || '') || undefined,
+            model: String(piDispatchPayload.model || '') || undefined,
+            task_index: Number(piDispatchPayload.task_index ?? 0),
+            task_count: Number(piDispatchPayload.task_count ?? 1),
+            timestamp: Date.now(),
+          })
+        }
+      }
+      return
+    }
     if (
       isEkkoAgentSession(sessionId)
       && toolName === 'delegate_task'
@@ -2934,13 +3091,19 @@ function createChatState(scopedSessionId?: string) {
     const nextStream = reduceSubagentStream(currentStream, sessionId, evt)
     if (nextStream === currentStream) return
     subagentStreams.value.set(streamKey, nextStream)
+    if (nextStream.status !== 'running' && stoppingSubagentIds.value.has(streamKey)) {
+      const nextStopping = new Set(stoppingSubagentIds.value)
+      nextStopping.delete(streamKey)
+      stoppingSubagentIds.value = nextStopping
+    }
     const toolCallId = `subagent:${subagentId}`
-    const taskIndex = Number((evt as any).task_index ?? 0)
-    const taskCount = Number((evt as any).task_count ?? 1)
+    const isPiRuntime = nextStream.runtime === 'pi' || subagentId.startsWith('pi:')
+    const taskIndex = Number((evt as any).task_index ?? nextStream.taskIndex ?? 0)
+    const taskCount = Number((evt as any).task_count ?? nextStream.taskCount ?? 1)
     const label = `${taskIndex + 1}/${Math.max(1, taskCount || 1)}`
     const toolName = String((evt as any).tool || (evt as any).name || '')
     const toolCount = Number((evt as any).tool_count || 0)
-    const goal = String((evt as any).goal || '').trim()
+    const goal = String((evt as any).goal || nextStream.goal || '').trim()
     const rawText = String(evt.text || evt.preview || '')
     const text = rawText.trim()
     const summary = String((evt as any).summary || '').trim()
@@ -2959,12 +3122,12 @@ function createChatState(scopedSessionId?: string) {
 
     const msgs = getSessionMsgs(sessionId)
     const existing = msgs.find(m => m.role === 'tool' && m.toolCallId === toolCallId)
-      || findHermesBackgroundDelegateAnchor(msgs, evt)
+      || (!isPiRuntime ? findHermesBackgroundDelegateAnchor(msgs, evt) : undefined)
     const toolStatus = nextStream.status === 'running'
       ? 'running'
       : nextStream.status === 'completed' ? 'done' : 'error'
     const update: Partial<Message> = {
-      toolName: 'delegate_task',
+      toolName: isPiRuntime ? 'pi' : 'delegate_task',
       toolCallId,
       toolPreview: preview.slice(0, 220),
       toolArgs: eventName === 'subagent.tool'
@@ -2974,11 +3137,15 @@ function createChatState(scopedSessionId?: string) {
       toolDuration: Number.isFinite(duration) ? duration : undefined,
       toolResult: eventName === 'subagent.complete'
         ? JSON.stringify({
+            runtime: isPiRuntime ? 'pi' : undefined,
+            pi_task_id: nextStream.piTaskId,
+            repo: nextStream.repo,
             status: (evt as any).status || 'completed',
             summary: summary || text,
             api_calls: (evt as any).api_calls,
             input_tokens: (evt as any).input_tokens,
             output_tokens: (evt as any).output_tokens,
+            cost_usd: (evt as any).cost_usd,
             output_tail: (evt as any).output_tail,
           }, null, 2)
         : existing?.toolResult,
@@ -2999,13 +3166,42 @@ function createChatState(scopedSessionId?: string) {
   }
 
   function restorePersistedSubagentStreams(sessionId: string) {
+    const seenKeys = new Set<string>()
     for (const message of getSessionMsgs(sessionId)) {
       if (message.role !== 'tool' || !message.toolCallId?.startsWith('subagent:')) continue
       const subagentId = message.toolCallId.slice('subagent:'.length).trim()
-      if (!subagentId || subagentStreams.value.has(`${sessionId}:${subagentId}`)) continue
+      if (!subagentId) continue
+      const streamKey = `${sessionId}:${subagentId}`
+      seenKeys.add(streamKey)
       const payload = runtimeObjectPayload(message.toolResult)
       if (!payload) continue
-      const status = subagentStatus(payload.status)
+      // Pi 历史消息：只信 lifecycle_status；缺省 completed，避免 start() 的 running 幽灵。
+      const isPi = message.toolName === 'pi' || subagentId.startsWith('pi:') || payload.runtime === 'pi'
+      const statusRaw = isPi
+        ? (payload.lifecycle_status ?? (payload.status === 'running' ? 'completed' : payload.status))
+        : payload.status
+      const status = subagentStatus(statusRaw, 'completed')
+      const existing = subagentStreams.value.get(streamKey)
+      if (existing?.status === 'running' && status !== 'running') {
+        const restoredOutput = String(payload.output || payload.output_tail || payload.summary || '').trim()
+        handleSubagentEvent(sessionId, {
+          ...payload,
+          event: 'subagent.complete',
+          session_id: sessionId,
+          subagent_id: subagentId,
+          background: payload.mode === 'background',
+          background_snapshot: true,
+          status,
+          summary: restoredOutput || payload.summary,
+          timestamp: message.timestamp,
+        } as RunEvent)
+        continue
+      }
+      if (existing) continue
+      if (status !== 'running' && !String(payload.summary || payload.output || payload.output_tail || '').trim()) {
+        // 已结束且无摘要：不必再造一条 complete 流，避免刷新后工人栏闪现
+        if (isPi) continue
+      }
       const restoredOutput = String(payload.output || payload.output_tail || payload.summary || '').trim()
       handleSubagentEvent(sessionId, {
         ...payload,
@@ -3014,8 +3210,29 @@ function createChatState(scopedSessionId?: string) {
         subagent_id: subagentId,
         background: payload.mode === 'background',
         background_snapshot: true,
+        status,
         summary: restoredOutput || payload.summary,
         timestamp: message.timestamp,
+      } as RunEvent)
+    }
+    // 消息里已无记录、但仍标记 running 的 Pi 流：刷新后强制收口
+    for (const [streamKey, stream] of subagentStreams.value.entries()) {
+      if (stream.sessionId !== sessionId || stream.status !== 'running') continue
+      if (seenKeys.has(streamKey)) continue
+      if (stream.runtime !== 'pi' && !stream.subagentId.startsWith('pi:')) continue
+      handleSubagentEvent(sessionId, {
+        event: 'subagent.complete',
+        session_id: sessionId,
+        subagent_id: stream.subagentId,
+        runtime: 'pi',
+        pi_task_id: stream.piTaskId,
+        task_index: stream.taskIndex,
+        task_count: stream.taskCount,
+        goal: stream.goal,
+        model: stream.model,
+        status: 'completed',
+        background_snapshot: true,
+        timestamp: Date.now(),
       } as RunEvent)
     }
   }
@@ -3041,6 +3258,62 @@ function createChatState(scopedSessionId?: string) {
 
   function getSubagentStream(sessionId: string, subagentId: string): SubagentStream | null {
     return subagentStreams.value.get(`${sessionId}:${subagentId}`) || null
+  }
+
+  function getSessionSubagentStreams(sessionId: string): SubagentStream[] {
+    const list: SubagentStream[] = []
+    for (const stream of subagentStreams.value.values()) {
+      if (stream.sessionId === sessionId) {
+        list.push(stream)
+      }
+    }
+    list.sort((a, b) => {
+      const aRunning = a.status === 'running' ? 0 : 1
+      const bRunning = b.status === 'running' ? 0 : 1
+      if (aRunning !== bRunning) return aRunning - bRunning
+      if (a.taskIndex !== b.taskIndex) return a.taskIndex - b.taskIndex
+      return b.startedAt - a.startedAt
+    })
+    return list
+  }
+
+  function isStoppingSubagent(sessionId: string, subagentId: string): boolean {
+    return stoppingSubagentIds.value.has(`${sessionId}:${subagentId}`)
+  }
+
+  async function stopSubagent(
+    sessionId: string,
+    subagentId: string,
+    force = false,
+  ): Promise<{ ok: boolean; error?: string }> {
+    const sid = String(sessionId || '').trim()
+    const subId = String(subagentId || '').trim()
+    if (!sid || !subId) return { ok: false, error: 'missing parameters' }
+    const streamKey = `${sid}:${subId}`
+    if (stoppingSubagentIds.value.has(streamKey)) {
+      return { ok: true }
+    }
+    const nextStopping = new Set(stoppingSubagentIds.value)
+    nextStopping.add(streamKey)
+    stoppingSubagentIds.value = nextStopping
+
+    try {
+      const session = sessions.value.find(item => item.id === sid)
+      const profile = session?.profile || getActiveProfileName()
+      const res = await stopSubagentRun(sid, subId, { profile, force })
+      if (!res.ok) {
+        console.warn(`[subagent] 停止后台任务失败，会话 ${sid}，子任务 ${subId}，原因: ${res.error || 'unknown'}`)
+      }
+      return { ok: Boolean(res.ok), error: res.error }
+    } catch (err) {
+      const msg = err instanceof Error ? err.message : String(err)
+      console.warn(`[subagent] 停止后台任务异常，会话 ${sid}，子任务 ${subId}，原因: ${msg}`)
+      return { ok: false, error: msg }
+    } finally {
+      const after = new Set(stoppingSubagentIds.value)
+      after.delete(streamKey)
+      stoppingSubagentIds.value = after
+    }
   }
 
   function handleMoaEvent(sessionId: string, evt: RunEvent) {
@@ -6124,6 +6397,9 @@ function createChatState(scopedSessionId?: string) {
     activePendingClarify,
     subagentStreams,
     getSubagentStream,
+    getSessionSubagentStreams,
+    isStoppingSubagent,
+    stopSubagent,
     removeQueuedMessage,
     insertQueuedMessage,
     setMessageReference,
