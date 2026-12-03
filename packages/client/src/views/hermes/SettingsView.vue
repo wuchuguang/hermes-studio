@@ -11,6 +11,7 @@ import { useI18n } from "vue-i18n";
 import { useSettingsStore } from "@/stores/hermes/settings";
 import DisplaySettings from "@/components/hermes/settings/DisplaySettings.vue";
 import ProxySettings from "@/components/hermes/settings/ProxySettings.vue";
+import GatewayAutoStartSettings from "@/components/hermes/settings/GatewayAutoStartSettings.vue";
 import CompressionSettings from "@/components/hermes/settings/CompressionSettings.vue";
 import PrivacySettings from "@/components/hermes/settings/PrivacySettings.vue";
 import ModelSettings from "@/components/hermes/settings/ModelSettings.vue";
@@ -117,6 +118,7 @@ onMounted(() => {
           </NTabPane>
           <NTabPane name="proxy" :tab="t('settings.tabs.proxy')">
             <ProxySettings />
+            <GatewayAutoStartSettings standalone />
           </NTabPane>
           <NTabPane name="compression" :tab="t('settings.tabs.compression')">
             <CompressionSettings />

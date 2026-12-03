@@ -1068,6 +1068,13 @@ export default {
     },
   },
   settings: {
+    memory: {
+      source: 'Paylaşılan bellek MCP',
+      sourceHint: 'Belleği shared-memory MCP sunucusu sağlar. Oturuma enjekte etme ve arama bu sunucu üzerinden yapılır; yerleşik MEMORY.md anahtarları ve karakter sınırları kullanılmaz.',
+      missing: 'shared-memory yapılandırılmamış. MCP yönetiminde ekleyip etkinleştirin.',
+      openMcp: 'MCP yönetimini aç',
+      command: 'Başlatma komutu',
+    },
     privacy: {
       policy: 'Gizlilik bildirimi',
     },
@@ -1290,5 +1297,13 @@ export default {
     colActions: "İşlemler",
     autoUpdateOn: "Otomatik güncelleme: Açık",
     autoUpdateOff: "Otomatik güncelleme: Kapalı",
+  },
+  subagent: {
+    title: 'Arka plan görevi', piTitle: 'Pi çalışanı', workerBadge: 'alt ajan', workersTitle: 'Arka plan çalışanları',
+    activeRunning: '{count} arka plan çalışanı çalışıyor', stop: 'Durdur', stopping: 'Durduruluyor...', stopFailed: 'Arka plan görevi durdurulamadı',
+    expand: 'Arka plan görevlerini genişlet', collapse: 'Arka plan görevlerini daralt',
+    noGoal: 'Adsız arka plan görevi', open: 'Canlı arka plan görevi çıktısını aç', close: 'Arka plan görevi çıktısını kapat',
+    waiting: 'Canlı çıktı bekleniyor...', tool: 'Araç', tools: '{count} araç', tokens: '{input} giriş · {output} çıkış',
+    started: 'Başlatıldı', running: 'Çalışıyor', completed: 'Tamamlandı', failed: 'Başarısız', cancelled: 'İptal edildi', interrupted: 'Durduruldu',
   },
 }
