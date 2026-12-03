@@ -2,6 +2,7 @@
 import { DEFAULT_REASONING_EFFORTS, agentReasoningEffortOptions, agentReasoningEffortValue, modelReasoningEfforts } from '@/utils/model-reasoning-effort'
 import type { NativeEffortChoice } from '@/utils/native-model-families'
 import { isBuiltinEkkoSession, isExternalCodingAgentSession, isHermesSession } from '@/utils/hermes/session-agent'
+import { agentSupportsSessionModelSwitching } from '@/utils/agent-catalog'
 import { EKKO_SESSION_COMMAND_DEFINITIONS } from '@/utils/hermes/bridge-session-commands'
 import type { Attachment, Session } from '@/stores/hermes/chat'
 import { useChatStore } from '@/stores/hermes/chat'
@@ -9,6 +10,7 @@ import { useAppStore } from '@/stores/hermes/app'
 import { useProfilesStore } from '@/stores/hermes/profiles'
 import { useSettingsStore } from '@/stores/hermes/settings'
 import { fetchContextLength } from '@/api/studio/sessions'
+import type { AgentPermissionMode } from '@/api/studio/agents'
 import { setModelContext } from '@/api/hermes/model-context'
 import { fetchSkills, type SkillCategory, type SkillInfo } from '@/api/hermes/skills'
 import { deleteSkillBundleApi, fetchSkillBundles, type SkillBundleInfo } from '@/api/hermes/skill-bundles'
@@ -57,6 +59,10 @@ const props = withDefaults(defineProps<{
   stopControl?: { active: boolean; pending: boolean; allowSend?: boolean; request: () => Promise<void> | void }
   sendDisabled?: boolean
   submit?: (text: string, attachments?: Attachment[]) => Promise<boolean>
+  showPermissionAction?: boolean
+  permissionMode?: AgentPermissionMode
+  permissionDisabled?: boolean
+  askPermissionDisabled?: boolean
 }>(), {
   modelLabel: '',
   modelDisabled: false,
@@ -68,23 +74,43 @@ const props = withDefaults(defineProps<{
   reasoningEffort: '',
   reasoningEffortDisabled: false,
   sendDisabled: false,
+  showPermissionAction: false,
+  permissionMode: 'full_access',
+  permissionDisabled: false,
+  askPermissionDisabled: false,
 })
 
 const composerSession = computed(() => props.draft ? null : chatStore.activeSession)
 const submitting = ref(false)
+const showPermissionPopover = ref(false)
 
 const emit = defineEmits<{
   modelClick: [event: MouseEvent]
   voiceClick: []
   'update:reasoningEffort': [value: string]
+  'update:permissionMode': [value: AgentPermissionMode]
 }>()
+
+const permissionModeLabel = computed(() => (
+  props.permissionMode === 'ask' ? t('chat.permissionModeAsk') : t('chat.permissionModeFullAccess')
+))
+
+function selectPermissionMode(mode: AgentPermissionMode) {
+  if (props.permissionDisabled || submitting.value) return
+  if (mode === 'ask' && props.askPermissionDisabled) return
+  emit('update:permissionMode', mode)
+  showPermissionPopover.value = false
+}
 
 const reasoningSession = computed(() => props.draft ? props.draftConfig : composerSession.value)
 const defaultReasoningEffortLabel = computed(() => t(props.reasoningEffortDisabled && isHermesSession(reasoningSession.value)
   ? 'chat.reasoningEffort.options.default' : 'chat.reasoningEffort.options.none'))
 const isMoaSession = computed(() => reasoningSession.value?.provider === 'moa')
 const isGlobalCodingAgentSession = computed(() => reasoningSession.value?.codingAgentMode === 'global')
-const isReadOnlyCodingAgentEffort = computed(() => !props.draft && isGlobalCodingAgentSession.value && isExternalCodingAgentSession(composerSession.value))
+const isReadOnlyCodingAgentEffort = computed(() =>
+  !props.draft && isGlobalCodingAgentSession.value && isExternalCodingAgentSession(composerSession.value)
+  && !agentSupportsSessionModelSwitching(composerSession.value?.codingAgentId || composerSession.value?.agent || ''),
+)
 function effortLabel(value: string) {
   return DEFAULT_REASONING_EFFORTS.includes(value) || ['ultra', 'disabled', 'enabled'].includes(value) ? t(`chat.reasoningEffort.options.${value}`) : value
 }
@@ -156,7 +182,9 @@ watch([reasoningEffortOptions, requestedReasoningEffort, canEditReasoningEffort]
     return
   }
   const fallback = agentReasoningEffortValue('', options)
-  if ((!requested && fallback) || (!isGlobalCodingAgentSession.value && requested && !options.some(option => option.value === requested))) {
+  const shouldAutoWrite = (!isGlobalCodingAgentSession.value || props.draft)
+    && ((!requested && fallback) || (!isGlobalCodingAgentSession.value && requested && !options.some(option => option.value === requested)))
+  if (shouldAutoWrite) {
     if (!props.draft && !props.managedReasoningEffort) {
       const key = JSON.stringify([chatStore.activeSessionId,
         reasoningSession.value?.profile, reasoningSession.value?.provider, reasoningSession.value?.model, requested, fallback])
@@ -1388,6 +1416,79 @@ function openAttachmentPreview(attachment: Attachment) {
             {{ t('chat.attachFiles') }}
           </NTooltip>
 
+          <slot name="after-attach" />
+
+          <NPopover
+            v-if="showPermissionAction"
+            v-model:show="showPermissionPopover"
+            trigger="click"
+            placement="top-start"
+            :disabled="permissionDisabled || submitting"
+          >
+            <template #trigger>
+              <NTooltip trigger="hover" :disabled="isMobileViewport || showPermissionPopover">
+                <template #trigger>
+                  <NButton
+                    quaternary
+                    size="small"
+                    :circle="isMobileViewport"
+                    class="permission-mode-button"
+                    :color="permissionMode === 'ask' ? 'var(--success)' : 'var(--warning)'"
+                    :disabled="permissionDisabled || submitting"
+                    :aria-label="`${t('chat.permissionMode')}: ${permissionModeLabel}`"
+                    aria-haspopup="menu"
+                    :aria-expanded="showPermissionPopover"
+                    @keydown.esc.stop="showPermissionPopover = false"
+                  >
+                    <template #icon>
+                      <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                        <path d="M12 2.8 4.8 5.8v5.5c0 4.6 3.1 8.8 7.2 9.9 4.1-1.1 7.2-5.3 7.2-9.9V5.8L12 2.8Z"/>
+                        <path v-if="permissionMode === 'ask'" d="m9.2 12.2 1.9 1.9 3.9-4.1"/>
+                        <path v-else d="M12 8.2v3.6M12 15.2h.01"/>
+                      </svg>
+                    </template>
+                    <template v-if="!isMobileViewport" #default>{{ permissionModeLabel }}</template>
+                  </NButton>
+                </template>
+                {{ t('chat.permissionMode') }}: {{ permissionModeLabel }}
+              </NTooltip>
+            </template>
+
+            <div class="permission-mode-popover" role="radiogroup" :aria-label="t('chat.permissionMode')" @keydown.esc.stop="showPermissionPopover = false">
+              <div class="permission-mode-popover-heading">{{ draft ? t('chat.permissionMode') : t('chat.permissionModeNextTurn') }}</div>
+              <button
+                type="button"
+                role="radio"
+                class="permission-mode-option"
+                :class="{ active: permissionMode === 'full_access' }"
+                :aria-checked="permissionMode === 'full_access'"
+                :disabled="permissionDisabled || submitting"
+                @click="selectPermissionMode('full_access')"
+              >
+                <span class="permission-mode-option-copy">
+                  <span class="permission-mode-option-title">{{ t('chat.permissionModeFullAccess') }}</span>
+                  <span class="permission-mode-option-desc">{{ t('chat.permissionModeFullAccessHint') }}</span>
+                </span>
+                <span class="permission-mode-option-check" aria-hidden="true">{{ permissionMode === 'full_access' ? '✓' : '' }}</span>
+              </button>
+              <button
+                type="button"
+                role="radio"
+                class="permission-mode-option"
+                :class="{ active: permissionMode === 'ask', disabled: askPermissionDisabled }"
+                :aria-checked="permissionMode === 'ask'"
+                :disabled="permissionDisabled || submitting || askPermissionDisabled"
+                @click="selectPermissionMode('ask')"
+              >
+                <span class="permission-mode-option-copy">
+                  <span class="permission-mode-option-title">{{ t('chat.permissionModeAsk') }}</span>
+                  <span class="permission-mode-option-desc">{{ askPermissionDisabled ? t('chat.permissionModeAskUnsupported') : t('chat.permissionModeAskHint') }}</span>
+                </span>
+                <span class="permission-mode-option-check" aria-hidden="true">{{ permissionMode === 'ask' ? '✓' : '' }}</span>
+              </button>
+            </div>
+          </NPopover>
+
           <ScreenshotButton :key="chatStore.activeSessionId || 'new'" :mobile="isMobileViewport" @capture="file => addFiles([file])" />
 
           <NDropdown
@@ -2526,6 +2627,85 @@ function openAttachmentPreview(attachment: Attachment) {
 
 .toolbar-icon-button {
   color: $text-muted;
+}
+
+.permission-mode-button svg {
+  display: block;
+  flex: none;
+}
+
+.permission-mode-popover {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  width: min(268px, calc(100vw - 48px));
+  padding: 2px 0;
+}
+
+.permission-mode-popover-heading {
+  padding: 2px 8px 4px;
+  color: $text-muted;
+  font-size: calc(var(--font-size-base, 14px) * 11 / 14);
+  font-weight: 500;
+}
+
+.permission-mode-option {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px;
+  width: 100%;
+  padding: 8px 10px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: $text-primary;
+  text-align: left;
+  cursor: pointer;
+  transition: background-color 0.14s ease;
+
+  &:hover:not(:disabled) {
+    background: var(--bg-hover);
+  }
+
+  &.active {
+    background: var(--bg-hover);
+  }
+
+  &:disabled {
+    opacity: 0.48;
+    cursor: not-allowed;
+  }
+}
+
+.permission-mode-option-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
+.permission-mode-option-title {
+  font-size: calc(var(--font-size-base, 14px) * 13 / 14);
+  font-weight: 500;
+  line-height: 1.3;
+  color: $text-primary;
+}
+
+.permission-mode-option-desc {
+  font-size: calc(var(--font-size-base, 14px) * 11.5 / 14);
+  line-height: 1.35;
+  color: $text-muted;
+}
+
+.permission-mode-option-check {
+  flex: none;
+  width: 14px;
+  color: $accent-primary;
+  font-size: 13px;
+  font-weight: 600;
+  line-height: 1.3;
+  text-align: right;
 }
 
 .send-button {

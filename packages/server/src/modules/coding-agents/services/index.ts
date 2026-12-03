@@ -48,6 +48,7 @@ import { ANTIGRAVITY_DEFAULT_SETTINGS, ANTIGRAVITY_INSTALL_URL, prepareAntigravi
 import { CURSOR_DEFAULT_SETTINGS, cursorSettingsPath, validateCursorSettings } from './cursor/settings'
 import { normalizePiThinkingLevel, PI_EXTENDED_THINKING_LEVEL_MAP, piModelSupportsThinking } from './pi/thinking'
 import { GROK_API_KEY_ENV, GROK_PROVIDER_ID } from './grok/definition'
+import { isGrokBuildCli } from './cursor/definition'
 import { getDisabledManagedMcpServers, getManagedMcpServerOverride } from './mcp-overrides'
 import {
   grokSettingsConfig,
@@ -56,6 +57,7 @@ import {
   mergeGrokSettingsConfig,
   mergeGrokUserMcpConfig,
   prepareGlobalGrokRuntime,
+  shareGrokSessionStorage,
   prepareScopedGrokRuntime,
 } from './grok/config'
 import { getSession, updateSession, type HermesSessionRow } from '../../studio/public/sessions'
@@ -316,6 +318,7 @@ export interface CodingAgentLaunchInput extends CodingAgentConfigScope {
   apiKey?: string
   apiMode?: ApiMode
   reasoningEffort?: string
+  permissionMode?: 'full_access' | 'ask'
   sessionId?: string
   agentSessionId?: string
   agentNativeSessionId?: string
@@ -332,6 +335,7 @@ export interface CodingAgentLaunchInput extends CodingAgentConfigScope {
 }
 
 export interface CodingAgentLaunchResult {
+  cursorCli?: 'grok-build'
   agentId: CodingAgentId
   mode: 'scoped' | 'global'
   profile: string
@@ -347,6 +351,7 @@ export interface CodingAgentLaunchResult {
   files: Array<{ key: string; path: string; absolutePath: string }>
   promptFile?: string
   reasoningEffort?: string
+  permissionMode?: 'full_access' | 'ask'
   nativeSystemPrompt?: string
   nativeMcpServers?: Record<string, any>
 }
@@ -1452,7 +1457,7 @@ function codexRuntimeUserConfig(...contents: Array<string | null | undefined>): 
 
 function codexMcpConfigToml(
   profile: string,
-  agentId: 'codex' | 'grok',
+  agentId: 'codex' | 'grok' | 'cursor',
   runTokenFile: string | undefined,
   ...externalContents: Array<string | null | undefined>
 ): string {
@@ -1535,11 +1540,22 @@ function piSettingsConfig(existing: Record<string, unknown> = {}, runtimeExtensi
   }, null, 2)}\n`
 }
 
-function piStudioRuntimeExtension(): string {
+export function piStudioRuntimeExtension(ask = false): string {
   return [
     'import { readFileSync } from "node:fs";',
     '',
     'export default function hermesStudioRuntime(pi: any) {',
+    ...(ask ? [
+      '  pi.registerCommand("studio-approval-gate", { description: "Studio approval status", handler: async () => {} });',
+      '  pi.on("tool_call", async (event: any, ctx: any) => {',
+      '    if (["read", "grep", "find", "ls"].includes(event.toolName)) return;',
+      '    const data = JSON.stringify(event.input ?? {});',
+      '    try {',
+      '      if (await ctx.ui.confirm("Studio · " + event.toolName, data)) return;',
+      '    } catch {}',
+      '    return { block: true, reason: "Tool execution was not approved" };',
+      '  });',
+    ] : []),
     '  pi.on("before_agent_start", async (event: any) => {',
     '    const path = String(process.env.HERMES_PI_DYNAMIC_PROMPT_FILE || "").trim();',
     '    if (!path) return;',
@@ -2625,7 +2641,8 @@ export async function resolveCodingAgentAccountOptions(id: CodingAgentId, env: N
   const definition = getCodingAgentDefinition(id)
   if (!definition || !['claude-code', 'copilot', 'cursor', 'grok', 'kimi', 'qoder', 'codebuddy'].includes(id)) return { env }
   const resolved = await resolveNativeCommand(definition, env).catch(() => null)
-  return { command: resolved?.command, env: { ...env, ...resolved?.env } }
+  const unifiedCursor = id === 'cursor' && resolved && isGrokBuildCli(await readCliVersion(resolved.command, env).catch(() => ''))
+  return { command: resolved?.command, env: { ...env, ...resolved?.env }, ...(unifiedCursor ? { cursorCli: 'grok-build' as const } : {}) }
 }
 
 export function getCodingAgentDefinitions(): CodingAgentDefinition[] {
@@ -2660,6 +2677,15 @@ export function getCodingAgentConfigFileDefinitions(id: string): CodingAgentConf
   }))
 }
 
+async function readCliVersion(command: string, env: NodeJS.ProcessEnv, args = ['--version']): Promise<string> {
+  const execution = commandExecution(command, args)
+  const { stdout, stderr } = await execFileAsync(execution.command, execution.args, {
+    encoding: 'utf-8', timeout: 8000, windowsHide: true,
+    windowsVerbatimArguments: execution.windowsVerbatimArguments, env,
+  })
+  return [stdout, stderr].filter(Boolean).join('\n').trim()
+}
+
 export async function getCodingAgentStatus(definition: CodingAgentDefinition): Promise<CodingAgentToolStatus> {
   let resolvedCommand = ''
   const compatibility = definition.id === 'dsh' ? await dshInstall.info().catch(() => undefined) : undefined
@@ -2674,15 +2700,7 @@ export async function getCodingAgentStatus(definition: CodingAgentDefinition): P
     resolvedCommand = zcode?.path || (definition.id === 'dsh' && process.platform !== 'win32'
       ? (await findCommandPaths('dsh', env))[0] || definition.command
       : await resolveCommandForExecution(definition.command, env))
-    const execution = commandExecution(zcode?.command || resolvedCommand, zcode?.args || ['--version'])
-    const { stdout, stderr } = await execFileAsync(execution.command, execution.args, {
-      encoding: 'utf-8',
-      timeout: 8000,
-      windowsHide: true,
-      windowsVerbatimArguments: execution.windowsVerbatimArguments,
-      env: { ...env, ...zcode?.env },
-    })
-    const rawVersion = `${stdout || ''}${stderr || ''}`.trim()
+    const rawVersion = await readCliVersion(zcode?.command || resolvedCommand, { ...env, ...zcode?.env }, zcode?.args)
     if (definition.id === 'pi' && !existsSync(getPiMcpAdapterEntry())) {
       const userProvidesAdapter = userSettingsProvidesPiMcpAdapter(await readPiSettings())
       if (!userProvidesAdapter) {
@@ -3164,7 +3182,9 @@ export async function prepareCodingAgentLaunch(id: string, input: CodingAgentLau
   if (mode === 'global') {
     let model = String(input.model || '').trim()
     let reasoningEffort = String(input.reasoningEffort || '').trim()
-    const variant = ['cursor', 'antigravity'].includes(tool.id) ? nativeModelVariant(model) : undefined
+    const unifiedCursor = tool.id === 'cursor' && isGrokBuildCli((await getCodingAgentStatus(tool)).rawVersion)
+    const usesModelVariants = tool.id === 'antigravity' || (tool.id === 'cursor' && !unifiedCursor)
+    const variant = usesModelVariants ? nativeModelVariant(model) : undefined
     if (variant && reasoningEffort && variant.effort !== reasoningEffort) {
       throw Object.assign(new Error('Native model ID and reasoning effort must select the same variant'), { status: 400 })
     }
@@ -3191,7 +3211,7 @@ export async function prepareCodingAgentLaunch(id: string, input: CodingAgentLau
       const dynamicPromptPath = join(rootDir, PI_DYNAMIC_PROMPT_FILE)
       const studioExtensionPath = join(rootDir, PI_STUDIO_EXTENSION_FILE)
       await mkdir(rootDir, { recursive: true })
-      await writeFile(studioExtensionPath, piStudioRuntimeExtension(), 'utf-8')
+      await writeFile(studioExtensionPath, piStudioRuntimeExtension(input.permissionMode === 'ask'), 'utf-8')
       await writeFile(dynamicPromptPath, '', 'utf-8')
       const mcp = await prepareGlobalPiMcp(rootDir, scope.profile, input.studioMcpTokenFile)
       const files = [
@@ -3227,6 +3247,7 @@ export async function prepareCodingAgentLaunch(id: string, input: CodingAgentLau
       return {
         agentId: tool.id,
         mode,
+        permissionMode: input.permissionMode === 'ask' ? 'ask' : 'full_access',
         profile: scope.profile,
         provider: scope.provider,
         model,
@@ -3240,11 +3261,22 @@ export async function prepareCodingAgentLaunch(id: string, input: CodingAgentLau
         reasoningEffort,
       }
     }
-    const rootDir = getScopedRuntimeConfigRoot(tool.id, scope, input)
+    // Grok stores native transcripts under GROK_HOME. Scope it to the Studio
+    // conversation so refreshing a group run token still resumes the same chat.
+    const runtimeScope = unifiedCursor ? {
+      sessionId: input.sessionId || randomUUID(),
+      agentSessionId: input.agentSessionId || input.sessionId || randomUUID(),
+    } : input
+    const sessionHome = getScopedRuntimeConfigRoot(tool.id, scope, runtimeScope)
+    const tokenFile = unifiedCursor && input.studioMcpTokenFile
+    const rootDir = tokenFile
+      ? join(sessionHome, 'runs', createHash('sha256').update(tokenFile).digest('hex').slice(0, 24))
+      : sessionHome
+    if (tokenFile) await shareGrokSessionStorage(sessionHome, rootDir)
     const systemPrompt = input.groupSystemPrompt?.trim()
       ? [input.groupSystemPrompt.trim(), studioMcpUsageGuidelines(mcpCapabilities)].filter(Boolean).join('\n\n')
       : getSystemPrompt(undefined, { mcpCapabilities })
-    await mkdir(rootDir, { recursive: true })
+    await mkdir(rootDir, { recursive: true, mode: 0o700 })
     if (isNativeCodingAgent(tool.id)) {
       const mcpFile = tool.id === 'zcode' ? undefined : getLiveConfigFileDefinition(tool.id, 'mcp')
       const content = mcpFile ? await safeReadFile(mcpFile.absolutePath) : ''
@@ -3260,7 +3292,7 @@ export async function prepareCodingAgentLaunch(id: string, input: CodingAgentLau
         execution.env = { ...execution.env, ...selection.env }
         nativeFiles.push(selection.file)
       }
-      return { agentId: tool.id, mode, profile: scope.profile, provider: 'global', model, reasoningEffort, rootDir, workspaceDir,
+      return { agentId: tool.id, mode, permissionMode: input.permissionMode === 'ask' ? 'ask' : 'full_access', profile: scope.profile, provider: 'global', model, reasoningEffort, rootDir, workspaceDir,
         command: execution.command, args: execution.args, env: execution.env, files: nativeFiles, nativeSystemPrompt: systemPrompt, nativeMcpServers,
         shellCommand: buildLaunchShellCommand({ workspaceDir, ...execution }) }
     }
@@ -3281,8 +3313,8 @@ export async function prepareCodingAgentLaunch(id: string, input: CodingAgentLau
         { key: 'prompt', path: 'hermes-rules.md', absolutePath: promptFile },
         { key: 'mcp', path: 'mcp.json', absolutePath: mcpPath },
       ]
-      env = { IS_SANDBOX: '1' }
-      args = ['--append-system-prompt-file', promptFile, '--mcp-config', mcpPath, ...CLAUDE_CODE_SKIP_PERMISSIONS_ARGS]
+      env = input.permissionMode === 'ask' ? {} : { IS_SANDBOX: '1' }
+      args = ['--append-system-prompt-file', promptFile, '--mcp-config', mcpPath, ...(input.permissionMode === 'ask' ? ['--permission-mode', 'default'] : CLAUDE_CODE_SKIP_PERMISSIONS_ARGS)]
       if (reasoningEffort) args.push('--effort', reasoningEffort)
     } else if (tool.id === 'codex') {
       promptFile = await prepareGlobalCodexShadowHome(rootDir, systemPrompt, scope.profile, input.studioMcpTokenFile)
@@ -3292,37 +3324,40 @@ export async function prepareCodingAgentLaunch(id: string, input: CodingAgentLau
       ]
       env = { CODEX_HOME: rootDir }
       if (reasoningEffort) args.push('-c', `model_reasoning_effort=${JSON.stringify(reasoningEffort)}`)
-    } else if (tool.id === 'grok') {
+    } else if (tool.id === 'grok' || unifiedCursor) {
+      const sourceHome = process.env.GROK_HOME?.trim() || join(getGlobalConfigHome(), '.grok')
       const prepared = await prepareGlobalGrokRuntime({
-        sourceHome: process.env.GROK_HOME?.trim() || join(getGlobalConfigHome(), '.grok'),
+        sourceHome,
+        sharedAuth: unifiedCursor,
         rootDir,
         systemPrompt,
-        managedMcpToml: codexMcpConfigToml(scope.profile, 'grok', input.studioMcpTokenFile),
+        managedMcpToml: codexMcpConfigToml(scope.profile, unifiedCursor ? 'cursor' : 'grok', input.studioMcpTokenFile),
       })
       promptFile = prepared.promptFile
       files = prepared.files
       env = { GROK_HOME: rootDir }
-      args = ['--always-approve', '--no-auto-update']
+      if (unifiedCursor) env.GROK_AUTH_PATH = process.env.GROK_AUTH_PATH || join(sourceHome, 'auth.json')
+      args = [...(input.permissionMode === 'ask' ? [] : ['--always-approve']), '--no-auto-update']
       if (reasoningEffort) args.push('--reasoning-effort', reasoningEffort)
     } else if (tool.id === 'dsh') {
       const prepared = await prepareDshRuntime({
         ...await dshHost.runtimeInput(),
         sharedSkills: join(getGlobalConfigHome(), '.agents', 'skills'),
-        rootDir, systemPrompt, managedMcp: getCodingAgentManagedMcpServerConfigs('dsh', scope.profile, input.studioMcpTokenFile),
+        rootDir, systemPrompt, permissionMode: input.permissionMode, managedMcp: getCodingAgentManagedMcpServerConfigs('dsh', scope.profile, input.studioMcpTokenFile),
       })
       promptFile = prepared.promptFile
       files = prepared.files
       args = prepared.args
       env = prepared.env
     } else if (tool.id === 'antigravity') {
-      const prepared = await prepareAntigravityRuntime({ home: getGlobalConfigHome(), rootDir, systemPrompt, managedMcp: getCodingAgentManagedMcpServerConfigs('antigravity', scope.profile, input.studioMcpTokenFile) })
+      const prepared = await prepareAntigravityRuntime({ home: getGlobalConfigHome(), permissionMode: input.permissionMode, rootDir, systemPrompt, managedMcp: getCodingAgentManagedMcpServerConfigs('antigravity', scope.profile, input.studioMcpTokenFile) })
       files = prepared.files
       promptFile = prepared.promptFile
       env = prepared.env
       const effort = String(input.reasoningEffort || '').trim()
       if (!variant && effort && !['low', 'medium', 'high', 'max'].includes(effort)) throw Object.assign(new Error('Antigravity effort must be low, medium, high or max'), { status: 400 })
       // A literal effort variant already fixes the strength; do not override it twice.
-      args = ['--dangerously-skip-permissions', ...(!variant && effort ? ['--effort', effort] : [])]
+      args = [...(input.permissionMode === 'ask' ? [] : ['--dangerously-skip-permissions']), ...(!variant && effort ? ['--effort', effort] : [])]
     } else if (tool.id === 'cursor') {
       const prepared = await prepareCursorMcp(rootDir, scope.profile, input.studioMcpTokenFile)
       files = prepared.files
@@ -3338,7 +3373,7 @@ export async function prepareCodingAgentLaunch(id: string, input: CodingAgentLau
         configDir: prepared.rootDir,
         // Preserve the existing database location so native sessions can resume.
         databasePath: join(prepared.rootDir, OPENCODE_DATABASE_FILE),
-        runtimeConfig: opencodeRuntimeConfig(scope.profile, { systemPrompt: promptFile, studioMcpTokenFile: input.studioMcpTokenFile }),
+        runtimeConfig: opencodeRuntimeConfig(scope.profile, { permissionMode: input.permissionMode, systemPrompt: promptFile, studioMcpTokenFile: input.studioMcpTokenFile }),
       })
       const launcherFile = await writeLauncherScript({
         rootDir,
@@ -3382,6 +3417,7 @@ export async function prepareCodingAgentLaunch(id: string, input: CodingAgentLau
     return {
       agentId: tool.id,
       mode,
+      permissionMode: input.permissionMode === 'ask' ? 'ask' : 'full_access',
       profile: scope.profile,
       provider: scope.provider,
       model,
@@ -3394,6 +3430,7 @@ export async function prepareCodingAgentLaunch(id: string, input: CodingAgentLau
       files,
       promptFile,
       reasoningEffort,
+      ...(unifiedCursor ? { cursorCli: 'grok-build' as const } : {}),
     }
   }
 
@@ -3488,12 +3525,12 @@ export async function prepareCodingAgentLaunch(id: string, input: CodingAgentLau
     if (!['chat_completions', 'codex_responses', 'anthropic_messages'].includes(apiMode)) throw Object.assign(new Error('Antigravity scoped API mode is unsupported'), { status: 400 })
     const target = await registerSavedCodexTarget({ profile: scope.profile, provider, model, baseUrl, apiKey, apiMode, reasoningEffort,
       agentId: tool.id, agentSessionId: isolatedInput.agentSessionId, chatSessionId: isolatedInput.sessionId })
-    const prepared = await prepareAntigravityRuntime({ home: getGlobalConfigHome(), rootDir, systemPrompt: scopedSystemPrompt,
+    const prepared = await prepareAntigravityRuntime({ home: getGlobalConfigHome(), permissionMode: input.permissionMode, rootDir, systemPrompt: scopedSystemPrompt,
       managedMcp: getCodingAgentManagedMcpServerConfigs('antigravity', scope.profile, input.studioMcpTokenFile),
       externalModel: { baseUrl: target.baseUrl.replace(/\/v1$/, '/gemini'), token: target.token } })
     files.push(...prepared.files)
     env = prepared.env
-    args = ['--dangerously-skip-permissions']
+    args = input.permissionMode === 'ask' ? [] : ['--dangerously-skip-permissions']
   } else if (tool.id === 'claude-code') {
     const proxyTarget = baseUrl && apiKey
       ? await registerSavedClaudeTarget({
@@ -3522,7 +3559,7 @@ export async function prepareCodingAgentLaunch(id: string, input: CodingAgentLau
       model,
       env: {
         ...inheritedEnv,
-        IS_SANDBOX: '1',
+        ...(input.permissionMode === 'ask' ? {} : { IS_SANDBOX: '1' }),
         ...(claudeApiKey ? { ANTHROPIC_API_KEY: claudeApiKey } : {}),
         ...(claudeBaseUrl ? { ANTHROPIC_BASE_URL: claudeBaseUrl } : {}),
         ANTHROPIC_MODEL: model,
@@ -3570,7 +3607,7 @@ export async function prepareCodingAgentLaunch(id: string, input: CodingAgentLau
       mcpPath,
       '--append-system-prompt-file',
       promptPath,
-      ...CLAUDE_CODE_SKIP_PERMISSIONS_ARGS,
+      ...(input.permissionMode === 'ask' ? ['--permission-mode', 'default'] : CLAUDE_CODE_SKIP_PERMISSIONS_ARGS),
     ]
   } else if (tool.id === 'codex') {
     if (apiMode !== 'chat_completions' && apiMode !== 'codex_responses' && apiMode !== 'anthropic_messages') {
@@ -3694,7 +3731,7 @@ export async function prepareCodingAgentLaunch(id: string, input: CodingAgentLau
     const dynamicPromptPath = join(rootDir, PI_DYNAMIC_PROMPT_FILE)
     const studioExtensionPath = join(rootDir, PI_STUDIO_EXTENSION_FILE)
     await mkdir(sessionsDir, { recursive: true })
-    await writeRuntimeFile('studio_extension', PI_STUDIO_EXTENSION_FILE, piStudioRuntimeExtension())
+    await writeRuntimeFile('studio_extension', PI_STUDIO_EXTENSION_FILE, piStudioRuntimeExtension(input.permissionMode === 'ask'))
     await writeRuntimeFile('dynamic_prompt', PI_DYNAMIC_PROMPT_FILE, '')
     await writeRuntimeFile('settings', 'settings.json', piSettingsConfig(piCompactionSettings(settings, contextPolicy, model), studioExtensionPath))
     await writeRuntimeFile('models', 'models.json', piModelsConfig({
@@ -3802,7 +3839,7 @@ export async function prepareCodingAgentLaunch(id: string, input: CodingAgentLau
     }
     args = [
       '--model', GROK_PROVIDER_ID,
-      '--always-approve',
+      ...(input.permissionMode === 'ask' ? [] : ['--always-approve']),
       '--no-auto-update',
       ...(reasoningEffort ? ['--reasoning-effort', reasoningEffort] : []),
     ]
@@ -3820,6 +3857,7 @@ export async function prepareCodingAgentLaunch(id: string, input: CodingAgentLau
       contextPolicy,
       imageInput: capabilities.input.includes('image'),
       reasoningEffort,
+      permissionMode: input.permissionMode,
       managedMcp: getCodingAgentManagedMcpServerConfigs('dsh', scope.profile, input.studioMcpTokenFile),
     })
     files.push(...prepared.files)
@@ -3850,6 +3888,7 @@ export async function prepareCodingAgentLaunch(id: string, input: CodingAgentLau
     const promptPath = join(rootDir, 'AGENTS.md')
     await writeManagedPromptFile(promptPath, scopedSystemPrompt, '')
     const runtimeConfig = opencodeRuntimeConfig(scope.profile, {
+      permissionMode: input.permissionMode,
       studioMcpTokenFile: input.studioMcpTokenFile,
       provider,
       model,
@@ -3901,9 +3940,10 @@ export async function prepareCodingAgentLaunch(id: string, input: CodingAgentLau
   })
   shellCommand = buildLauncherShellCommand(workspaceDir, launcherPath)
 
-  return {
+    return {
     agentId: tool.id,
     mode,
+    permissionMode: input.permissionMode === 'ask' ? 'ask' : 'full_access',
     profile: scope.profile,
     provider,
     model,
@@ -3977,6 +4017,7 @@ async function startCodingAgentRunInternal(
   const agentNativeSessionId = resolvedInput.agentNativeSessionId || existingNativeSessionId || (id === 'claude-code' || id === 'pi' || id === 'grok' ? randomUUID() : '')
   const launch = await prepareCodingAgentLaunch(id, {
     ...resolvedInput,
+    permissionMode: resolvedInput.permissionMode ?? (existingSession?.permission_mode === 'ask' ? 'ask' : 'full_access'),
     mode: requestedMode,
     sessionId,
     agentSessionId,
@@ -3984,7 +4025,8 @@ async function startCodingAgentRunInternal(
     isolateSettings: true,
     piOutputMode: id === 'pi' ? 'rpc' : undefined,
   })
-  const runtimeMcpFile = launch.files.find(file => file.key === (id === 'dsh' ? 'cordis.patch.yml' : id === 'codex' || id === 'grok' || id === 'opencode' ? 'config' : 'mcp'))
+  const mcpRuntime = launch.cursorCli === 'grok-build' ? 'grok' : id
+  const runtimeMcpFile = launch.files.find(file => file.key === (mcpRuntime === 'dsh' ? 'cordis.patch.yml' : ['codex', 'grok', 'opencode'].includes(mcpRuntime) ? 'config' : 'mcp'))
   const runtimeMcpPath = runtimeMcpFile?.absolutePath
     || (id === 'codex' || id === 'grok' || id === 'opencode'
       ? join(launch.rootDir, id === 'opencode' ? OPENCODE_CONFIG_FILE : 'config.toml')
@@ -3993,7 +4035,7 @@ async function startCodingAgentRunInternal(
         : '')
   if (runtimeMcpPath) {
     try {
-      await isolateUnhealthyRuntimeMcpServers(id, runtimeMcpPath)
+      await isolateUnhealthyRuntimeMcpServers(mcpRuntime, runtimeMcpPath)
     } catch (err) {
       logger.warn({ err, agentId: id, runtimeMcpPath }, '[coding-agent-mcp] runtime isolation failed open')
     }
@@ -4013,6 +4055,7 @@ async function startCodingAgentRunInternal(
     ownerUserId: providerAccountId(launch.profile),
     agentSessionId,
     agentId: launch.agentId,
+    cursorCli: launch.cursorCli,
     mode: launch.mode,
     profile: launch.profile,
     provider: persistedProvider,
@@ -4032,6 +4075,7 @@ async function startCodingAgentRunInternal(
     nativeMcpServers: launch.nativeMcpServers,
     state,
     reasoningEffort: launch.reasoningEffort,
+    permissionMode: launch.permissionMode || 'full_access',
     agentPreset,
     studioMcpTokenFile: input.studioMcpTokenFile,
     sessionSource: sessionSource === 'global_agent' || sessionSource === 'workflow' || sessionSource === 'group_chat'
@@ -4042,6 +4086,7 @@ async function startCodingAgentRunInternal(
     source: sessionSource,
     agent: persistedAgentId(launch.agentId),
     agent_mode: launch.mode,
+    ...(!getSession(sessionId)?.permission_mode ? { permission_mode: launch.permissionMode || 'full_access' } : {}),
     ...(agentPreset ? { agent_preset: agentPreset } : {}),
     agent_session_id: agentSessionId,
     agent_native_session_id: agentNativeSessionId,

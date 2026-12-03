@@ -62,7 +62,7 @@ export async function readPersonArtifact(userId: number, executionId: string, pa
   return { path: local, content: content.slice(offset, offset + 6000), next_offset: offset + 6000 < content.length ? offset + 6000 : null,
     version: `${info.size}:${info.mtimeMs}` }
 }
-export function personTools(userId: number, role: PersonRole, taskId?: string, sessionId?: string): PersonTool[] {
+export function personTools(userId: number, role: PersonRole, taskId?: string, sessionId?: string, boundAgentId?: string | null): PersonTool[] {
   const ensureTask = (id: unknown) => { const value = personText(id, 'task_id', 100); if (taskId && taskId !== value) throw personError('Task outside role scope', 403); return value }
   const taskTools = role === 'main' ? personTaskTools(userId, sessionId || '') : []
   const tools: PersonTool[] = [
@@ -97,11 +97,11 @@ export function personTools(userId: number, role: PersonRole, taskId?: string, s
       const sessions = listPersonSessions(userId, String(args.search || '').slice(0, 200), offset, 11)
       return { current_session_id: sessionId, sessions: sessions.slice(0, 10).map(session => ({ session_id: session.id, name: session.title, last_active: session.last_active })), next_offset: sessions.length > 10 ? offset + 10 : null }
     }),
-    personTool('bot_agents_list', 'List worker Agent IDs and purposes. Follow next_offset. Assess suitability from stated purposes or verified capabilities; if no capable worker is identifiable, use bot_decision_request before dispatching.', { offset: integer }, [], async args => {
+    ...(!boundAgentId ? [personTool('bot_agents_list', 'List worker Agent IDs and purposes. Follow next_offset. Assess suitability from stated purposes or verified capabilities; if no capable worker is identifiable, use bot_decision_request before dispatching.', { offset: integer }, [], async args => {
       const agents = await personExecutionAgents(userId)
       const offset = Math.max(0, Math.min(agents.length, Math.floor(Number(args.offset) || 0)))
       return { agents: agents.slice(offset, offset + 5).map(agent => ({ ...agent, status: getAgentStatus(agent.selection) })), next_offset: offset + 5 < agents.length ? offset + 5 : null, revision: personSettings(userId).revision }
-    }),
+    })] : []),
     personTool('bot_agent_propose', 'Add, change or remove ONE worker Agent preset for this Bot. Use only when the user asks for it, or when this Bot has no Agent yet and the user wants you to set one up; read bot_agents_list first for ids and revision. The user confirms through a question before anything is saved; an unanswered or non-approving reply changes nothing. profile must be an existing one, model must be in that profile catalog, runtime defaults to hermes.', {
       action: { type: 'string', enum: ['create', 'update', 'delete'] }, agent_id: string, name: string, description: string,
       runtime: string, profile: string, provider: string, model: string, reasoning_effort: string, expected_revision: integer,

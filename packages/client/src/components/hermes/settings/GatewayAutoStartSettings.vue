@@ -1,15 +1,31 @@
 <script setup lang="ts">
-import { computed } from 'vue'
-import { NSelect, NSwitch, useMessage } from 'naive-ui'
+import { computed, ref } from 'vue'
+import { NButton, NSelect, NSwitch, useMessage } from 'naive-ui'
 import { useI18n } from 'vue-i18n'
 import { useSettingsStore } from '@/stores/hermes/settings'
 import { useProfilesStore } from '@/stores/hermes/profiles'
+import { restartProfileGateway } from '@/api/hermes/profiles'
 import SettingRow from './SettingRow.vue'
 
 const settingsStore = useSettingsStore()
 const profilesStore = useProfilesStore()
 const message = useMessage()
 const { t } = useI18n()
+
+const restarting = ref(false)
+const activeProfileName = computed(() => profilesStore.activeProfileName || profilesStore.activeProfile?.name || 'default')
+
+async function handleRestartGateway() {
+  restarting.value = true
+  try {
+    await restartProfileGateway(activeProfileName.value)
+    message.success(t('profiles.runtime.gatewayRestarted', { name: activeProfileName.value }))
+  } catch (err: any) {
+    message.error(err?.message || t('profiles.runtime.gatewayRestartFailed'))
+  } finally {
+    restarting.value = false
+  }
+}
 withDefaults(defineProps<{ standalone?: boolean }>(), {
   standalone: false,
 })
@@ -78,6 +94,12 @@ function saveExclude(value: string[]) {
   <section class="settings-section gateway-auto-start-settings" :class="{ standalone }">
     <h3 class="section-title">{{ t('settings.gatewayAutoStart.title') }}</h3>
     <p class="section-hint">{{ t('settings.gatewayAutoStart.description') }}</p>
+
+    <SettingRow :label="t('profiles.runtime.restartGateway')" :hint="t('profiles.runtime.gateway')">
+      <NButton type="primary" size="small" :loading="restarting" :disabled="restarting" @click="handleRestartGateway">
+        {{ t('profiles.runtime.restartGateway') }}
+      </NButton>
+    </SettingRow>
 
     <SettingRow :label="t('settings.gatewayAutoStart.enabled')" :hint="t('settings.gatewayAutoStart.enabledHint')">
       <NSwitch :value="enabled" @update:value="value => save({ enabled: value })" />

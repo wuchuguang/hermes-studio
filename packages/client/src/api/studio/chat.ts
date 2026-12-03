@@ -1,3 +1,4 @@
+import { observeStarTerminal } from '@/utils/star-interactions'
 import { socketEndpoint } from '@/utils/deployment-url'
 import type { TaskPlanSnapshot } from '@/utils/task-plan'
 import { io, type Socket } from 'socket.io-client'
@@ -48,6 +49,7 @@ export interface StartRunRequest {
   /** Per-session reasoning effort override.
    * Empty/undefined = use config.yaml default. */
   reasoning_effort?: string
+  permission_mode?: 'full_access' | 'ask'
   /** Whether completion messages from this session should be pushed. */
   push_enabled?: boolean
 }
@@ -121,6 +123,7 @@ export interface RunEvent {
   provider?: string
   api_mode?: ProviderApiMode
   reasoning_effort?: string
+  permission_mode?: 'full_access' | 'ask'
   push_enabled?: boolean
   status?: string
   summary?: string
@@ -195,6 +198,7 @@ export interface ResumeSessionPayload {
   provider?: string
   api_mode?: ProviderApiMode | ''
   reasoning_effort?: string
+  permission_mode?: 'full_access' | 'ask' | ''
   push_enabled?: boolean
   queueLength?: number
   queueMessages?: RunEvent['queued_messages']
@@ -977,6 +981,7 @@ export function connectChatRun(requestedProfile?: string | null, transport: Chat
     // Run lifecycle events
     on('run.started', globalRunStartedHandler)
     on('run.failed', globalRunFailedHandler)
+    for (const event of ['run.completed', 'run.failed', 'abort.completed']) on(event, data => { void observeStarTerminal(data) })
     on('run.completed', globalRunCompletedHandler)
     on('run.queued', globalRunQueuedHandler)
     on('run.queue_insertion.updated', globalQueueInsertionUpdatedHandler)
