@@ -37,7 +37,10 @@ function envPositiveInt(name) {
 
 function shouldPreserveBridgeOnShutdown() {
   const raw = String(process.env.HERMES_AGENT_BRIDGE_STOP_ON_SHUTDOWN || '').trim().toLowerCase()
-  return ['0', 'false', 'no', 'off'].includes(raw)
+  if (['1', 'true', 'yes', 'on'].includes(raw)) return false
+  if (['0', 'false', 'no', 'off'].includes(raw)) return true
+  // 与 server lifecycle 一致：默认保留 Agent Bridge，Studio 重启后续接 Hermes 会话。
+  return true
 }
 
 function getDaemonStopGraceMs(options = {}) {
@@ -494,9 +497,8 @@ function stopDaemon(options = {}) {
   try {
     try {
       process.kill(pid, restart ? 'SIGUSR2' : 'SIGTERM')
-      // Restart uses a shorter grace window than stop. By default the server
-      // still shuts down the bridge; set HERMES_AGENT_BRIDGE_STOP_ON_SHUTDOWN=0
-      // to keep the bridge across restarts.
+      // Restart 默认保留 Agent Bridge（与 server lifecycle 一致）；需要干净停机时
+      // 设 HERMES_AGENT_BRIDGE_STOP_ON_SHUTDOWN=1。
       const graceMs = getDaemonStopGraceMs({ restart })
       const attempts = Math.max(1, Math.ceil(graceMs / STOP_POLL_INTERVAL_MS))
       for (let i = 0; i < attempts; i++) {

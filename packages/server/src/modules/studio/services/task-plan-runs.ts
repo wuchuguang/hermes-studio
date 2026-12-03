@@ -49,7 +49,29 @@ export class TaskPlanRuns {
   constructor(
     private readonly commit: (snapshot: TaskPlanSnapshot) => void,
     private readonly publish: (sessionId: string, snapshot: TaskPlanSnapshot) => void,
+    private readonly latest?: (sessionId: string) => TaskPlanSnapshot | undefined,
   ) {}
+
+  /**
+   * 跨轮续做：派给后台工人的活会跨多轮，上一轮的卡片在轮次结束时定格为未完成。
+   * 本轮首个计划若复述了上一张卡至少一半的未完成步骤（文字相同），视为同一项工作，
+   * 沿用原卡片身份继续更新，不再新建一张步骤重复的卡片。群聊计划自带发布通道，不参与。
+   */
+  private continuedPlan(binding: Binding, plan: PlanUpdate['plan']): TaskPlanSnapshot | undefined {
+    if (binding.publish) return undefined
+    const previous = this.latest?.(binding.sessionId)
+    if (!previous || previous.execution_state === 'running' || !previous.plan_id.startsWith('mcp:')) return undefined
+    const steps = new Set<string>()
+    for (const step of plan) steps.add(step.step)
+    let unfinished = 0
+    let repeated = 0
+    for (const step of previous.plan) {
+      if (step.status === 'completed') continue
+      unfinished += 1
+      if (steps.has(step.step)) repeated += 1
+    }
+    return unfinished > 0 && repeated * 2 >= unfinished ? previous : undefined
+  }
 
   begin(sessionId: string, profile: string, resolve: Binding['resolve'], publish?: Binding['publish'], sessionTasksEnabled = false): string {
     this.finishSession(sessionId, 'interrupted')
@@ -58,6 +80,34 @@ export class TaskPlanRuns {
     this.bindings.set(contextId, { planId: `mcp:${randomUUID()}`, sessionId, profile, resolve, publish, sessionTasksEnabled })
     this.sessions.set(sessionId, contextId)
     return contextId
+  }
+
+  /** 本轮计划凭证中需要跨 Studio 重启保留的部分；群聊计划的发布通道无法落盘，不参与。 */
+  describe(contextId: string): { contextId: string; planId: string; sessionTasksEnabled: boolean } | undefined {
+    const binding = this.bindings.get(contextId)
+    if (!binding || binding.publish) return undefined
+    return { contextId, planId: binding.planId, sessionTasksEnabled: binding.sessionTasksEnabled }
+  }
+
+  /**
+   * Studio 重启后接回仍在运行的一轮：用原 context_id 重建凭证，模型手里的 context_id 继续有效；
+   * snapshot 为该轮已写入的计划（没有写过则为空），后续更新接在它的版本号之后。
+   */
+  restore(
+    saved: { contextId: string; planId: string; sessionTasksEnabled: boolean },
+    sessionId: string,
+    profile: string,
+    runId: string,
+    resolve: Binding['resolve'],
+    snapshot?: TaskPlanSnapshot,
+  ): void {
+    if (this.bindings.has(saved.contextId)) return
+    this.finishSession(sessionId, 'interrupted')
+    this.bindings.set(saved.contextId, {
+      planId: saved.planId, sessionId, profile, resolve, sessionTasksEnabled: saved.sessionTasksEnabled, runId,
+      ...(snapshot ? { snapshot } : {}),
+    })
+    this.sessions.set(sessionId, saved.contextId)
   }
 
   update(contextId: string, profile: string, input: Record<string, unknown>): TaskPlanSnapshot {
@@ -70,9 +120,11 @@ export class TaskPlanRuns {
     }
     const update = parseTaskPlanUpdate(input)
     const now = Date.now()
+    // 本轮首次写入时才判断是否续做；续上后身份与版本号接在原卡片之后，created_at 取当前时间让卡片归到本轮。
+    const base = binding.snapshot ?? this.continuedPlan(binding, update.plan)
     const snapshot: TaskPlanSnapshot = {
-      ...update, session_id: binding.sessionId, run_id: runId, plan_id: binding.planId,
-      revision: (binding.snapshot?.revision || 0) + 1, execution_state: 'running',
+      ...update, session_id: binding.sessionId, run_id: runId, plan_id: base?.plan_id ?? binding.planId,
+      revision: (base?.revision || 0) + 1, execution_state: 'running',
       created_at: binding.snapshot?.created_at ?? now, updated_at: now,
     }
     this.commit(snapshot)

@@ -35,11 +35,23 @@ interface ProfileState {
   current: SupervisedGateway | null
   respawnTimer: NodeJS.Timeout | null
   respawnAttempts: number
+  /**
+   * 接管看护的网关：不是本进程启动的（Studio 重启时保留下来的），拿不到子进程句柄，
+   * 只能按 pid 轮询。它退出后由本进程重新拉起，之后就是普通的托管子进程。
+   */
+  adopted: { pid: number; timer: NodeJS.Timeout } | null
 }
 
 const profileState = new Map<string, ProfileState>()
 const stoppingGateways = new Map<number, SupervisedGateway>()
 let managedGatewayShutdownStarted = false
+
+/**
+ * Hermes 网关「空闲后重启」的退出码（gateway/restart.py 的 GATEWAY_SERVICE_RESTART_EXIT_CODE）：
+ * 网关收到 SIGUSR1 后照常服务，等手上的会话全部结束才以该退出码退出，交给看护方重新拉起。
+ */
+const GATEWAY_PLANNED_RESTART_EXIT_CODE = 75
+const ADOPTED_GATEWAY_POLL_MS = 1000
 
 /** Delay before respawning a gateway that exited unexpectedly. */
 const RESPAWN_DELAY_MS = 2000
@@ -57,7 +69,7 @@ export interface ManagedGatewayShutdownResult {
 function getOrCreateProfileState(profileDir: string): ProfileState {
   let state = profileState.get(profileDir)
   if (!state) {
-    state = { current: null, respawnTimer: null, respawnAttempts: 0 }
+    state = { current: null, respawnTimer: null, respawnAttempts: 0, adopted: null }
     profileState.set(profileDir, state)
   }
   return state
@@ -69,6 +81,12 @@ type ListPosixDescendantPids = (pid: number) => number[]
 type KillPosixPid = (pid: number, signal: NodeJS.Signals) => void
 
 function clearRespawnTimer(state: ProfileState, profileDir: string): void {
+  // 凡是取消待重启的场合（重新启动、退役、关闭），对接管的网关也不再看护。
+  if (state.adopted) {
+    clearInterval(state.adopted.timer)
+    logger.info('[gateway-runner] 停止看护接管的网关，画像目录 %s，pid %s', profileDir, state.adopted.pid)
+    state.adopted = null
+  }
   if (!state.respawnTimer) return
   clearTimeout(state.respawnTimer)
   state.respawnTimer = null
@@ -386,6 +404,50 @@ export function forceStopManagedGateways(
   return entries.size
 }
 
+function gatewayPidAlive(pid: number): boolean {
+  try {
+    process.kill(pid, 0)
+    return true
+  } catch (err: any) {
+    return err?.code === 'EPERM'
+  }
+}
+
+/**
+ * 让一个正在运行的网关处于本进程的看护之下。
+ * - 'managed'：它本来就是本进程启动的子进程，退出事件已有处理；
+ * - 'adopted'：它是别的进程启动的（Studio 重启时保留下来的网关），改为按 pid 轮询，退出后重新拉起；
+ * - 'refused'：Studio 正在关闭，不再接管。
+ */
+export function superviseRunningGateway(hermesBin: string, profileDir: string, pid: number): 'managed' | 'adopted' | 'refused' {
+  if (managedGatewayShutdownStarted) return 'refused'
+  const state = getOrCreateProfileState(profileDir)
+  if (state.current?.pid === pid) return 'managed'
+  if (state.adopted?.pid === pid) return 'adopted'
+  if (state.adopted) clearInterval(state.adopted.timer)
+  const timer = setInterval(() => {
+    if (gatewayPidAlive(pid)) return
+    clearInterval(timer)
+    if (state.adopted?.pid === pid) state.adopted = null
+    // 已经有新的托管网关或待执行的重启时，不重复拉起。
+    if (managedGatewayShutdownStarted || state.current || state.respawnTimer) return
+    try {
+      const next = startGatewayRunManagedInternal(hermesBin, { profileDir, preserveRespawnAttempts: false })
+      logger.info('[gateway-runner] 接管的网关已退出，已重新拉起，画像目录 %s，旧 pid %s，新 pid %s', profileDir, pid, next.pid)
+    } catch (err) {
+      logger.error(
+        '[gateway-runner] 接管的网关退出后重新拉起失败，画像目录 %s，旧 pid %s，原因: %s',
+        profileDir, pid, err instanceof Error ? err.stack || err.message : String(err),
+      )
+    }
+  }, ADOPTED_GATEWAY_POLL_MS)
+  // 不因为看护轮询而阻止进程退出。
+  timer.unref()
+  state.adopted = { pid, timer }
+  logger.info('[gateway-runner] 已接管看护运行中的网关，画像目录 %s，pid %s', profileDir, pid)
+  return 'adopted'
+}
+
 export function startGatewayRunManaged(
   hermesBin: string,
   opts: { profileDir?: string } = {},
@@ -445,6 +507,19 @@ function startGatewayRunManagedInternal(
       // want the old child's exit to trigger anything.
       if (state.current?.pid !== pid) return
       state.current = null
+      if (code === GATEWAY_PLANNED_RESTART_EXIT_CODE && !managedGatewayShutdownStarted) {
+        // 网关按「空闲后重启」的约定主动退出：立即拉起，不算异常退出、不占重试次数。
+        try {
+          const next = startGatewayRunManagedInternal(hermesBin, { profileDir, preserveRespawnAttempts: true })
+          logger.info('[gateway-runner] 网关已空闲并按计划退出，已重新拉起，画像目录 %s，旧 pid %s，新 pid %s', profileDir, pid, next.pid)
+        } catch (err) {
+          logger.error(
+            '[gateway-runner] 网关按计划退出后重新拉起失败，画像目录 %s，旧 pid %s，原因: %s',
+            profileDir, pid, err instanceof Error ? err.stack || err.message : String(err),
+          )
+        }
+        return
+      }
       if (Date.now() - entry.startedAt >= RESPAWN_STABLE_RUN_MS) {
         state.respawnAttempts = 0
       }

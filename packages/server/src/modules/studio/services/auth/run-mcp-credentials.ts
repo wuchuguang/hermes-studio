@@ -39,10 +39,12 @@ export class RunMcpCredentials {
     }
     this.revoke(binding.sessionId, options.preserveOtherContexts ? binding.contextId : undefined)
     const token = `${TOKEN_PREFIX}${randomBytes(32).toString('base64url')}`
-    const directory = options.contextLookup ? dirname(runMcpContextTokenPath(binding.profile, binding.contextId))
-      : join(getWebUiHome(), 'runtime', 'mcp-credentials', randomUUID())
+    const tokenFile = options.contextLookup
+      ? runMcpContextTokenPath(binding.profile, binding.contextId)
+      : join(getWebUiHome(), 'runtime', 'mcp-credentials', randomUUID(), 'auth.json')
+    const directory = dirname(tokenFile)
     // Reuse the sensitive basename blocked by local, shared and remote file APIs.
-    const credential: Credential = { ...binding, tokenFile: join(directory, 'auth.json'), digest: digest(token) }
+    const credential: Credential = { ...binding, tokenFile, digest: digest(token) }
     // Register before IO so an abort during preparation can revoke this lease.
     this.tokens.set(credential.digest, credential)
     const contexts = this.sessions.get(binding.sessionId) || new Map<string, Credential>()
@@ -50,7 +52,16 @@ export class RunMcpCredentials {
     this.sessions.set(binding.sessionId, contexts)
     try {
       await mkdir(directory, { recursive: true, mode: 0o700 })
-      await writeFile(credential.tokenFile, JSON.stringify({ token, context_id: binding.contextId, profile: binding.profile }), { mode: 0o600, flag: 'wx' })
+      // contextLookup 路径在 Studio 崩溃重启后仍可能留着旧文件；内存里已无对应 token，
+      // 必须覆盖写入，否则 wx 会因 EEXIST 失败，群聊/共享 MCP 的 update_plan 一直 401。
+      if (options.contextLookup) {
+        try { unlinkSync(tokenFile) } catch { /* 没有旧文件时直接写新凭证。 */ }
+      }
+      await writeFile(
+        credential.tokenFile,
+        JSON.stringify({ token, context_id: binding.contextId, profile: binding.profile }),
+        { mode: 0o600, flag: options.contextLookup ? 'w' : 'wx' },
+      )
       if (contexts.get(binding.contextId) !== credential) {
         this.removeFile(credential)
         throw new Error('Run ended while preparing MCP credentials')

@@ -31,10 +31,10 @@ export function shouldStopAgentBridgeOnShutdown(_signal: string): boolean {
   if (['1', 'true', 'yes', 'on'].includes(raw)) return true
   if (['0', 'false', 'no', 'off'].includes(raw)) return false
 
-  // Restart now defaults to a fresh bridge so package/runtime upgrades do not
-  // attach to stale brokers. Operators can opt back into restart resume with
-  // HERMES_AGENT_BRIDGE_STOP_ON_SHUTDOWN=0.
-  return true
+  // 默认保留 Agent Bridge：Studio 重启（pm2 / CLI / 桌面）时 Hermes 会话继续跑，
+  // 新进程按登记簿接回。需要干净停机时显式设 HERMES_AGENT_BRIDGE_STOP_ON_SHUTDOWN=1。
+  // Bridge 代码版本不一致由 BridgeRecycler 在空闲后换新，不靠关机杀掉。
+  return false
 }
 
 export function shouldStopManagedGatewaysOnShutdown(env: NodeJS.ProcessEnv = process.env): boolean {
@@ -42,10 +42,10 @@ export function shouldStopManagedGatewaysOnShutdown(env: NodeJS.ProcessEnv = pro
   if (['1', 'true', 'yes', 'on'].includes(raw)) return true
   if (['0', 'false', 'no', 'off'].includes(raw)) return false
 
-  // Only gateways spawned through the managed runner are present in its
-  // ownership registry, so stopping by default cannot touch an externally
-  // managed gateway that Studio merely discovered.
-  return true
+  // 默认保留托管网关：飞书/微信等会话不因 Studio 重启中断。
+  // 仅托管 runner 登记过的进程会被停；外部自管网关本来就不在停机名单里。
+  // 需要随 Studio 一起退出时设 HERMES_WEB_UI_STOP_GATEWAYS_ON_SHUTDOWN=1。
+  return false
 }
 
 export interface AdditionalShutdownStep {
@@ -141,7 +141,8 @@ export function createShutdownHandler(
         // Stop accepting/routing chat work before stopping the bridge. This
         // lets ChatRunSocket release claimed background completions while the
         // broker is still reachable.
-        if (chatRunServer) await runShutdownStep('ChatRunSocket', () => chatRunServer.close())
+        // Agent Bridge 留着不停时，里面的 Hermes 运行继续执行，ChatRunSocket 只做交接、不做中断收尾。
+        if (chatRunServer) await runShutdownStep('ChatRunSocket', () => chatRunServer.close({ preserveBridgeRuns: Boolean(agentBridgeManager) && !stopAgentBridge }))
         await runShutdownStep('Chat webhook dispatcher', () => stopChatWebhookDispatcher())
 
         // These runtimes own the most likely long-lived descendants (PTYs,

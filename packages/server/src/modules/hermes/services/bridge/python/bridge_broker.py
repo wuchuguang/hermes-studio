@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import atexit
+import hashlib
 import json
 import os
 import socket
@@ -19,6 +20,32 @@ from bridge_transport import (
     _worker_endpoint,
     _write_json_response,
 )
+
+def _bridge_code_fingerprint() -> str:
+    """Fingerprint of the bridge sources this broker was started from.
+
+    The broker survives Studio restarts, so a newer Studio can find an older
+    broker still serving. Studio computes the same digest over its own copy
+    (file names sorted, name and content each followed by NUL) and recycles
+    the broker once it is idle when the two differ.
+    """
+    digest = hashlib.sha256()
+    try:
+        for path in sorted(Path(__file__).resolve().parent.glob("*.py"), key=lambda item: item.name):
+            digest.update(path.name.encode("utf-8"))
+            digest.update(b"\0")
+            digest.update(path.read_bytes())
+            digest.update(b"\0")
+    except OSError as exc:
+        print(f"[hermes_bridge] failed to fingerprint bridge sources: {exc}", file=sys.stderr, flush=True)
+        return ""
+    return digest.hexdigest()
+
+
+# Computed once at startup: it must describe the code loaded in this process,
+# not whatever a later Studio build has since written to disk.
+BRIDGE_CODE_FINGERPRINT = _bridge_code_fingerprint()
+
 
 class BridgeBroker:
     IDLE_TIMEOUT_SECONDS = 30 * 60
@@ -236,6 +263,7 @@ class BridgeBroker:
                     "pid": os.getpid(),
                     "endpoint": self.endpoint,
                 },
+                "code_fingerprint": BRIDGE_CODE_FINGERPRINT,
                 "workers": workers,
                 "worker_details": worker_details,
                 "active_sessions": active_sessions,
@@ -324,7 +352,7 @@ class BridgeBroker:
             )
             return self._forward(profile, req, worker_key)
 
-        if action in {"interrupt", "request_boundary_interrupt", "cancel_boundary_interrupt", "steer", "command", "switch_session_model", "goal_evaluate", "goal_pause", "status", "get_history", "get_session_title", "destroy"}:
+        if action in {"interrupt", "stop_subagent", "request_boundary_interrupt", "cancel_boundary_interrupt", "steer", "command", "switch_session_model", "goal_evaluate", "goal_pause", "status", "get_history", "get_session_title", "destroy"}:
             session_id = str(req.get("session_id") or "")
             profile, worker_key = self._route_for_session(session_id, req.get("profile"), req.get("worker_key") if "worker_key" in req else None)
             resp = self._forward(profile, req, worker_key)

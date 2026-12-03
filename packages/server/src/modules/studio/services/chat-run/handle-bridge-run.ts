@@ -82,6 +82,28 @@ function parseBackgroundDelegation(
   toolName: string,
   output: string,
 ): { delegationId: string; status: string; payload: Record<string, unknown> } | null {
+  if (toolName === 'pi_dispatch_start' || toolName === 'pi_dispatch_steer') {
+    try {
+      const payload = JSON.parse(output) as Record<string, unknown>
+      const taskId = stringValue(payload.id)
+      if (payload.ok !== true || !taskId) return null
+      const delegationId = stringValue(payload.subagent_id) || `pi:${taskId}`
+      return {
+        delegationId,
+        status: stringValue(payload.status) || 'running',
+        payload: {
+          ...payload,
+          runtime: 'pi',
+          mode: 'background',
+          delegation_id: delegationId,
+          subagent_id: delegationId,
+          pi_task_id: taskId,
+        },
+      }
+    } catch {
+      return null
+    }
+  }
   if (toolName !== 'delegate_task') return null
   try {
     const payload = JSON.parse(output) as Record<string, unknown>
@@ -578,6 +600,9 @@ async function handleBridgeRunImpl(
   state.activeRunMarker = runMarker
   state.runId = undefined
   state.abortController = undefined
+  state.bridgeResumePoint = undefined
+  state.bridgeChunkInFlight = false
+  state.bridgeDetached = false
   state.bridgeOutput = ''
   state.bridgePendingAssistantContent = ''
   state.bridgeAssistantMessageId = undefined
@@ -681,7 +706,20 @@ async function handleBridgeRunImpl(
     })
   }
 
-  if (data.background_delegation_id && !callbackContext) {
+  const canRebuildPiCallbackFromDb = Boolean(
+    data.background_delegation_id
+    && data.background_delegation_id.startsWith('pi:')
+    && sessionRow,
+  )
+  if (data.background_delegation_id && !callbackContext && canRebuildPiCallbackFromDb) {
+    bridgeLogger.info({
+      sessionId: session_id,
+      delegationId: data.background_delegation_id,
+      profile,
+    }, '[chat-run-socket] pi 后台任务回调缺少进程内延续上下文，已自动改用数据库历史重建上下文继续执行')
+  }
+
+  if (data.background_delegation_id && !callbackContext && !canRebuildPiCallbackFromDb) {
     const error = `Background callback ${data.background_delegation_id} cannot continue because its origin context is unavailable.`
     bridgeLogger.error({ sessionId: session_id, delegationId: data.background_delegation_id }, error)
     if (data.background_claim_id) {
@@ -828,6 +866,7 @@ async function handleBridgeRunImpl(
     )
     if (sessionMap.get(session_id) !== state || state.activeRunMarker !== runMarker) return
     state.runId = started.run_id
+    state.bridgeResumePoint = { cursor: 0, eventCursor: 0, output: '' }
     if (data.background_delegation_id && data.background_claim_id) {
       await bridge.completeBackgroundNotification(
         session_id,
@@ -874,38 +913,44 @@ async function handleBridgeRunImpl(
     let lastChunk: AgentBridgeOutput | null = null
     let sawTerminalChunk = false
     for await (const chunk of bridge.streamOutput(started.run_id, {
-      shouldContinue: () => sessionMap.get(session_id) === state && state.activeRunMarker === runMarker,
+      shouldContinue: () => sessionMap.get(session_id) === state && state.activeRunMarker === runMarker && !state.bridgeDetached,
     })) {
-      if (state.activeRunMarker !== runMarker) break
+      if (state.activeRunMarker !== runMarker || state.bridgeDetached) break
       lastChunk = chunk
-      await applyBridgeChunkAsync(
-        nsp,
-        socket,
-        state,
-        session_id,
-        runMarker,
-        chunk,
-        emit,
-        profile,
-        sessionMap,
-        bridge,
-        dequeueNextQueuedRun,
-        fullInstructions,
-        { model: resolvedModel, provider: resolvedProvider },
-        runSource,
-        workspace,
-        currentInputTokens,
-        shouldPersistUserMessage && displayRole === 'user',
-        data.model_groups,
-        runMetadata,
-      )
+      state.bridgeChunkInFlight = true
+      try {
+        await applyBridgeChunkAsync(
+          nsp,
+          socket,
+          state,
+          session_id,
+          runMarker,
+          chunk,
+          emit,
+          profile,
+          sessionMap,
+          bridge,
+          dequeueNextQueuedRun,
+          fullInstructions,
+          { model: resolvedModel, provider: resolvedProvider },
+          runSource,
+          workspace,
+          currentInputTokens,
+          shouldPersistUserMessage && displayRole === 'user',
+          data.model_groups,
+          runMetadata,
+        )
+      } finally {
+        state.bridgeChunkInFlight = false
+      }
+      markBridgeResumePoint(state, runMarker, chunk)
       if (chunk.done) {
         sawTerminalChunk = true
         void pollBridgeGeneratedTitleAfterRun(bridge, session_id, profile, emit, started.run_id)
         break
       }
     }
-    if (!sawTerminalChunk && state.activeRunMarker === runMarker && state.isWorking) {
+    if (!sawTerminalChunk && state.activeRunMarker === runMarker && state.isWorking && !state.bridgeDetached) {
       bridgeLogger.warn({
         sessionId: session_id,
         runId: started.run_id,
@@ -959,6 +1004,8 @@ async function handleBridgeRunImpl(
     }
     if (sessionMap.get(session_id) !== state || state.activeRunMarker !== runMarker) return
     if (!state.isWorking) return
+    // Studio 正在关闭且保留 Bridge 运行：读取中断不是运行失败，留给新进程接回。
+    if (state.bridgeDetached) return
     state.bridgePendingToolCallMarkup = undefined
     flushBridgePendingToDb(state, session_id, runMarker)
     updateSessionStats(session_id)
@@ -1012,6 +1059,31 @@ async function handleBridgeRunImpl(
   }
 }
 
+/**
+ * 记录已完整处理到的读取位置。Studio 关闭时先把文本缓冲落库，再把这个位置交给新进程，
+ * 新进程从这里续读：之前的内容已在数据库里，不重放；之后的内容一条不落。
+ */
+function markBridgeResumePoint(state: SessionState, runMarker: string, chunk: AgentBridgeOutput): void {
+  if (state.activeRunMarker !== runMarker || chunk.done) return
+  if (typeof chunk.cursor !== 'number' || typeof chunk.event_cursor !== 'number') return
+  state.bridgeResumePoint = { cursor: chunk.cursor, eventCursor: chunk.event_cursor, output: state.bridgeOutput || '' }
+}
+
+/** 按出现顺序维护「已请求、未处理」的审批/澄清事件；判定口径与 pending-interactions 一致。 */
+function trackPendingBridgeInteraction(pending: Map<string, Record<string, unknown>>, event: Record<string, unknown>): void {
+  const type = typeof event.event === 'string' ? event.event : ''
+  const kind = type.startsWith('approval.') ? 'approval' : type.startsWith('clarify.') ? 'clarify' : ''
+  const id = kind ? event[`${kind}_id`] : undefined
+  if (!kind || !id) return
+  const key = `${kind}:${String(id)}`
+  if (type.endsWith('.requested')) {
+    pending.set(key, event)
+  } else if (type.endsWith('.resolved')) {
+    const outcome = String(event.reason || event.outcome || '')
+    if (event.stale || event.resolved !== false || ['timeout', 'timed_out', 'aborted', 'cancelled', 'canceled'].includes(outcome)) pending.delete(key)
+  }
+}
+
 function latestAssistantText(state: SessionState): string {
   for (let i = state.messages.length - 1; i >= 0; i -= 1) {
     const message = state.messages[i]
@@ -1033,12 +1105,21 @@ export async function resumeBridgeRun(
     workspace?: string | null
     source?: string | null
     onEvent?: (event: string, payload: any) => void
+    /** Studio 正常关闭时记下的续读位置；有它就精确续读，没有才按快照文本对齐。 */
+    resumeFrom?: {
+      cursor: number
+      eventCursor: number
+      output: string
+      pendingMarkup?: string
+      toolCounter?: number
+      pendingTools?: Array<{ id: string; name: string; arguments: string; startedAt: number }>
+    }
   },
   sessionMap: Map<string, SessionState>,
   bridge: AgentBridgeClient,
   dequeueNextQueuedRun: (socket: Socket, sessionId: string, fallbackProfile?: string) => void,
 ) {
-  const { sessionId, runId, profile, instructions } = args
+  const { sessionId, runId, profile, instructions, resumeFrom } = args
   const runSource = normalizeBridgeRunSource(args.source)
   const state = getOrCreateSession(sessionMap, sessionId)
 
@@ -1050,12 +1131,17 @@ export async function resumeBridgeRun(
   state.runId = runId
   state.activeRunMarker = runMarker
   state.bridgeRunPollMarker = runMarker
-  state.bridgeOutput = state.bridgeOutput || latestAssistantText(state)
+  state.bridgeDetached = false
+  state.bridgeChunkInFlight = false
+  state.bridgeOutput = resumeFrom ? resumeFrom.output : state.bridgeOutput || latestAssistantText(state)
+  state.bridgeResumePoint = resumeFrom
+    ? { cursor: resumeFrom.cursor, eventCursor: resumeFrom.eventCursor, output: resumeFrom.output }
+    : undefined
   state.bridgePendingAssistantContent = state.bridgePendingAssistantContent || ''
   state.bridgePendingReasoningContent = state.bridgePendingReasoningContent || ''
-  state.bridgePendingToolCallMarkup = state.bridgePendingToolCallMarkup || ''
-  state.bridgePendingTools = state.bridgePendingTools || []
-  state.bridgeToolCounter = state.bridgeToolCounter || 0
+  state.bridgePendingToolCallMarkup = resumeFrom?.pendingMarkup ?? (state.bridgePendingToolCallMarkup || '')
+  state.bridgePendingTools = resumeFrom?.pendingTools?.length ? resumeFrom.pendingTools.map(tool => ({ ...tool })) : state.bridgePendingTools || []
+  state.bridgeToolCounter = resumeFrom?.toolCounter ?? (state.bridgeToolCounter || 0)
 
   const emit = (event: string, payload: any) => {
     const tagged = { ...payload, session_id: sessionId }
@@ -1068,8 +1154,38 @@ export async function resumeBridgeRun(
     }
   }
 
-  let cursor = 0
-  let eventCursor = 0
+  const resumeSessionRow = getSession(sessionId)
+  const resumePermissionMode = resolveEffectiveAgentPermissionMode({
+    stored: resumeSessionRow?.permission_mode,
+    source: runSource,
+    supportedModes: builtinAgentPermissionModes('hermes'),
+    isBot: isPrivatePersonSession(sessionId) || Boolean(resumeSessionRow?.bot_type),
+  })
+  const resumeRunMetadata: BridgeRunMetadata = {
+    permissionMode: resumePermissionMode,
+    backgroundDelegationIds: new Set<string>(),
+    originContext: {
+      runtime: 'hermes',
+      version: 1,
+      sessionId,
+      messages: state.messages.map(message => ({
+        role: message.role,
+        content: message.content,
+        ...(message.tool_calls?.length ? { tool_calls: structuredClone(message.tool_calls) } : {}),
+        ...(message.tool_call_id ? { tool_call_id: message.tool_call_id } : {}),
+        ...(message.tool_name ? { name: message.tool_name } : {}),
+      })) as ChatMessage[],
+      model: args.model || resumeSessionRow?.model || '',
+      provider: args.provider || resumeSessionRow?.provider || '',
+      profile,
+      instructions,
+      workspace: args.workspace ?? resumeSessionRow?.workspace ?? null,
+      reasoningEffort: resumeSessionRow?.reasoning_effort || undefined,
+    },
+  }
+
+  let cursor = resumeFrom?.cursor ?? 0
+  let eventCursor = resumeFrom?.eventCursor ?? 0
   try {
     const snapshot = await bridge.getResult(runId)
     if (sessionMap.get(sessionId) !== state || state.activeRunMarker !== runMarker) {
@@ -1078,19 +1194,32 @@ export async function resumeBridgeRun(
     }
     const deltas = Array.isArray(snapshot.deltas) ? snapshot.deltas.map(String) : []
     const snapshotEvents = Array.isArray(snapshot.events) ? snapshot.events : []
+    // 已读过的事件不重放，但其中仍在等用户处理的审批/澄清必须补发，否则重启后界面没有提示、运行一直卡在等待。
+    const replayedEventCount = resumeFrom ? Math.min(resumeFrom.eventCursor, snapshotEvents.length) : snapshotEvents.length
+    const pendingInteractions = new Map<string, Record<string, unknown>>()
+    let eventIndex = 0
     for (const event of snapshotEvents) {
+      const position = eventIndex++
       if (!event || typeof event !== 'object' || Array.isArray(event)) continue
       const bridgeEvent = event as Record<string, unknown>
+      if (position < replayedEventCount) trackPendingBridgeInteraction(pendingInteractions, bridgeEvent)
       if (bridgeEvent.event === 'model.usage') {
         recordBridgeModelUsage(sessionId, runId, bridgeEvent, profile, {
           model: args.model,
           provider: args.provider,
         })
+      } else if (bridgeEvent.event === 'tool.completed') {
+        const snapshotToolName = stringValue(bridgeEvent.tool_name)
+        const snapshotOutput = typeof bridgeEvent.result === 'string'
+          ? bridgeEvent.result
+          : (typeof bridgeEvent.output === 'string' ? bridgeEvent.output : '')
+        const parsed = parseBackgroundDelegation(snapshotToolName, snapshotOutput)
+        if (parsed) resumeRunMetadata.backgroundDelegationIds.add(parsed.delegationId)
       }
     }
     const output = typeof snapshot.output === 'string' ? snapshot.output : deltas.join('')
     const persisted = state.bridgeOutput || ''
-    const missingOutput = output && output.startsWith(persisted) ? output.slice(persisted.length) : ''
+    const missingOutput = !resumeFrom && output && output.startsWith(persisted) ? output.slice(persisted.length) : ''
     if (missingOutput) {
       await applyBridgeChunkAsync(
         nsp,
@@ -1120,10 +1249,56 @@ export async function resumeBridgeRun(
         { model: args.model, provider: args.provider },
         runSource,
         args.workspace,
+        0,
+        true,
+        undefined,
+        resumeRunMetadata,
       )
     }
-    cursor = deltas.length
-    eventCursor = snapshotEvents.length
+    if (pendingInteractions.size > 0 && snapshot.status === 'running') {
+      bridgeLogger.info({
+        sessionId,
+        runId,
+        pending: [...pendingInteractions.keys()],
+      }, '[chat-run-socket] 接回 Bridge 运行时补发仍在等待用户处理的审批/澄清请求')
+      await applyBridgeChunkAsync(
+        nsp,
+        socket,
+        state,
+        sessionId,
+        runMarker,
+        {
+          ok: true,
+          run_id: runId,
+          session_id: sessionId,
+          status: 'running',
+          delta: '',
+          cursor: resumeFrom ? resumeFrom.cursor : deltas.length,
+          output: state.bridgeOutput || '',
+          done: false,
+          events: [...pendingInteractions.values()],
+          event_cursor: replayedEventCount,
+          error: null,
+        },
+        emit,
+        profile,
+        sessionMap,
+        bridge,
+        dequeueNextQueuedRun,
+        instructions,
+        { model: args.model, provider: args.provider },
+        runSource,
+        args.workspace,
+        0,
+        true,
+        undefined,
+        resumeRunMetadata,
+      )
+    }
+    if (!resumeFrom) {
+      cursor = deltas.length
+      eventCursor = snapshotEvents.length
+    }
   } catch (err) {
     bridgeLogger.warn({
       err: err instanceof Error ? { message: err.message, name: err.name } : err,
@@ -1134,34 +1309,47 @@ export async function resumeBridgeRun(
 
   try {
     for (;;) {
-      if (sessionMap.get(sessionId) !== state || state.activeRunMarker !== runMarker) return
+      if (sessionMap.get(sessionId) !== state || state.activeRunMarker !== runMarker || state.bridgeDetached) return
       const chunk = await bridge.getOutput(runId, cursor, eventCursor)
+      if (state.bridgeDetached) return
       cursor = chunk.cursor
       eventCursor = chunk.event_cursor
       if (chunk.delta || chunk.done || (chunk.events && chunk.events.length > 0)) {
-        await applyBridgeChunkAsync(
-          nsp,
-          socket,
-          state,
-          sessionId,
-          runMarker,
-          chunk,
-          emit,
-          profile,
-          sessionMap,
-          bridge,
-          dequeueNextQueuedRun,
-          instructions,
-          { model: args.model, provider: args.provider },
-          runSource,
-          args.workspace,
-        )
+        state.bridgeChunkInFlight = true
+        try {
+          await applyBridgeChunkAsync(
+            nsp,
+            socket,
+            state,
+            sessionId,
+            runMarker,
+            chunk,
+            emit,
+            profile,
+            sessionMap,
+            bridge,
+            dequeueNextQueuedRun,
+            instructions,
+            { model: args.model, provider: args.provider },
+            runSource,
+            args.workspace,
+            0,
+            true,
+            undefined,
+            resumeRunMetadata,
+          )
+        } finally {
+          state.bridgeChunkInFlight = false
+        }
+        markBridgeResumePoint(state, runMarker, chunk)
       }
       if (chunk.done) return
       await delay(100)
     }
   } catch (err) {
     if (sessionMap.get(sessionId) !== state || state.activeRunMarker !== runMarker) return
+    // Studio 正在关闭且保留 Bridge 运行：读取中断不是运行失败，留给新进程接回。
+    if (state.bridgeDetached) return
     state.isWorking = false
     state.isAborting = false
     state.profile = undefined
@@ -1435,6 +1623,9 @@ async function applyBridgeChunkAsync(
         event: evType,
         run_id: chunk.run_id,
         subagent_id: ev.subagent_id,
+        runtime: ev.runtime,
+        pi_task_id: ev.pi_task_id,
+        repo: ev.repo,
         parent_id: ev.parent_id,
         depth: ev.depth,
         task_index: ev.task_index,
@@ -1464,6 +1655,22 @@ async function applyBridgeChunkAsync(
         timestamp: ev.timestamp,
         started_at: ev.started_at,
         updated_at: ev.updated_at,
+      }
+      const subagentId = stringValue(ev.subagent_id)
+      if (subagentId) {
+        state.backgroundTasks = state.backgroundTasks || {}
+        const previous = state.backgroundTasks[subagentId] || {}
+        state.backgroundTasks[subagentId] = {
+          ...previous,
+          ...payload,
+          subagent_id: subagentId,
+          last_event: evType,
+          last_tool: ev.tool_name || previous.last_tool,
+          status: evType === 'subagent.complete'
+            ? (ev.status || 'completed')
+            : (ev.status || previous.status || 'running'),
+          updated_at: ev.timestamp || Date.now() / 1000,
+        }
       }
       pushState(sessionMap, sessionId, evType, payload)
       emit(evType, payload)

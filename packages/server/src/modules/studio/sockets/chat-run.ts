@@ -1,4 +1,4 @@
-import { bindProviderSocket } from '../public/provider-account'
+import { bindProviderSocket, providerAccountId, withProviderAccount } from '../public/provider-account'
 import { stripLegacyProviderCredential } from '../contracts/legacy-provider-credential'
 import { respondAgentInteraction } from '../services/agents/interactions'
 import { personDisplayPage, personDisplayEvents, personDisplayBackgroundTasks, personDisplayEvent } from '../services/chat-run/person-display'
@@ -40,7 +40,11 @@ import { bindRunPushTarget, type PushRunRef, getRunPushTarget } from '../reposit
 import { ClarificationRuns } from '../services/clarification-runs'
 import { TaskPlanRuns, taskPlanRunInstruction } from '../services/task-plan-runs'
 import { runMcpCredentials } from '../services/auth/run-mcp-credentials'
-import { saveTaskPlan } from '../repositories/task-plan-store'
+import { findTaskPlanForRun, latestTaskPlan, saveTaskPlan } from '../repositories/task-plan-store'
+import {
+  consumeBridgeRunHandover, findBridgeRun, forgetBridgeRun, listBridgeRuns, rememberBridgeRun, sealBridgeRunsForShutdown,
+  type BridgeRunRecord,
+} from '../services/chat-run/bridge-run-registry'
 import { getSessionTasks, updateSessionTasks, SessionTasksError } from '../services/session-tasks'
 import { getSessionTaskPlans } from '../services/task-plans'
 import { bindLegacyAppEvents } from '../services/webhooks/legacy-app-events'
@@ -80,6 +84,7 @@ import {
   respondToChatEkkoToolApproval as respondToEkkoToolApproval,
 } from '../public/chat-agent-runtime'
 import { handleBridgeRun, resumeBridgeRun } from '../services/chat-run/handle-bridge-run'
+import { flushBridgePendingToDb } from '../services/chat-run/bridge-message'
 import { handleCodingAgentRun } from '../services/chat-run/handle-coding-agent-run'
 import { handlePluginAgentRun } from '../services/chat-run/handle-plugin-agent-run'
 import { AccountPendingInbox, isAccountPendingInbox } from './account-pending-inbox'
@@ -174,11 +179,18 @@ function persistHermesBackgroundResult(
       ? stateTasks.find(task => !goal || String(task.goal || '').trim() === goal)
       : undefined)
     const summary = String(result.summary || snapshot?.summary || snapshot?.preview || '').trim()
+    const resolvedRuntime = String(result.runtime || snapshot?.runtime || dispatch.runtime || (delegationId.startsWith('pi:') ? 'pi' : 'hermes'))
     return {
-      runtime: 'hermes',
+      runtime: resolvedRuntime,
       mode: 'background',
       delegation_id: delegationId,
       subagent_id: String(snapshot?.subagent_id || result.subagent_id || `${delegationId}:${index}`),
+      ...(result.pi_task_id || snapshot?.pi_task_id || dispatch.pi_task_id
+        ? { pi_task_id: result.pi_task_id || snapshot?.pi_task_id || dispatch.pi_task_id }
+        : {}),
+      ...(result.repo || snapshot?.repo || dispatch.repo
+        ? { repo: result.repo || snapshot?.repo || dispatch.repo }
+        : {}),
       task_index: index,
       task_count: eventResults.length,
       goal,
@@ -189,6 +201,7 @@ function persistHermesBackgroundResult(
       started_at: snapshot?.started_at || event.dispatched_at,
       completed_at: snapshot?.completed_at || event.completed_at,
       duration_seconds: result.duration_seconds || snapshot?.duration_seconds || event.duration_seconds || event.total_duration_seconds,
+      tool_count: result.tool_count || snapshot?.tool_count || event.tool_count,
       api_calls: result.api_calls || snapshot?.api_calls || event.api_calls,
       input_tokens: result.input_tokens || snapshot?.input_tokens,
       output_tokens: result.output_tokens || snapshot?.output_tokens,
@@ -198,7 +211,7 @@ function persistHermesBackgroundResult(
   const displayPayload = tasks.length === 1
     ? tasks[0]
     : {
-        runtime: 'hermes',
+        runtime: String(dispatch.runtime || (delegationId.startsWith('pi:') ? 'pi' : 'hermes')),
         mode: 'background',
         delegation_id: delegationId,
         status: String(event.status || 'completed'),
@@ -473,12 +486,14 @@ export class ChatRunSocket {
   private hermesQueueInsertionOperations = new Map<string, Promise<void>>()
   private readonly taskPlanRuns = new TaskPlanRuns(saveTaskPlan, (sessionId, snapshot) => {
     this.emitExternalEvent(sessionId, 'plan.updated', { event: 'plan.updated', ...snapshot })
-  })
+  }, latestTaskPlan)
   private readonly clarificationRuns = new ClarificationRuns((sessionId, event, payload) => {
     this.emitExternalEvent(sessionId, event, payload)
     if (event === 'clarify.resolved') this.clearClarifyEventState(sessionId, String(payload.clarify_id))
   })
   private bridgeResumePolls = new Set<string>()
+  /** Studio 关闭时保留在 Agent Bridge 里继续跑的会话；它们的计划、凭证不做收尾，留给新进程接回。 */
+  private readonly preservedBridgeSessions = new Set<string>()
   private readonly runWaiters = new Map<string, Set<(event: string, payload: any) => void>>()
   private readonly runHandlers = new Map<string, Set<Promise<void>>>()
   private readonly pendingMobileLocations = new Map<string, PendingMobileLocationRequest>()
@@ -618,6 +633,8 @@ export class ChatRunSocket {
 
   private finishTaskPlanRun(sessionId: string, event: string, payload?: any, contextId?: string) {
     if (!['run.completed', 'run.failed', 'abort.completed'].includes(event)) return
+    if (this.preservedBridgeSessions.has(sessionId)) return
+    forgetBridgeRun(sessionId, contextId)
     runMcpCredentials.revoke(sessionId, contextId)
     this.clarificationRuns.finishSession(sessionId, contextId)
     // A queue boundary can finish after its queued input was removed. Runtime
@@ -630,6 +647,66 @@ export class ChatRunSocket {
     } catch (err) {
       // Keep terminal run delivery working even if persistence fails; startup recovery settles the stored plan.
       logger.warn(err, '[chat-run-socket] failed to finish task plan for %s', sessionId)
+    }
+  }
+
+  /** Bridge 运行开始后登记到磁盘；Studio 重启后凭它沿用原来的本轮标记和计划凭证把运行接回。 */
+  private registerBridgeRun(sessionId: string, runId: unknown, profile: string, source: unknown, planContext?: string) {
+    const state = this.sessionMap.get(sessionId)
+    const runMarker = state?.activeRunMarker
+    if (!state || !runMarker || typeof runId !== 'string' || !runId) return
+    const userId = this.bridgeRunAccountId(sessionId, profile)
+    if (!userId) {
+      logger.warn(
+        '[chat-run-socket] Bridge 运行登记缺少 Studio 账号，会话 %s，运行 %s，画像 %s；后台接回将推迟到用户打开该会话',
+        sessionId, runId, profile,
+      )
+    }
+    rememberBridgeRun({
+      sessionId,
+      runId,
+      runMarker,
+      profile,
+      userId,
+      source: String(source || state.source || 'cli'),
+      startedAt: state.runStartedAt && state.runStartedAt > 0 ? state.runStartedAt : Date.now(),
+      plan: planContext ? this.taskPlanRuns.describe(planContext) : undefined,
+    })
+  }
+
+  /**
+   * Studio 重启后重建本轮交互能力：澄清绑定 + 按 context_id 可查找的 MCP 凭证。
+   * 普通 Hermes 单聊在凭证文件缺失时仍可走画像 JWT；群聊 / 共享 MCP 必须靠 contextLookup 文件。
+   */
+  private async restoreBridgeRunInteraction(
+    sessionId: string,
+    profile: string,
+    plan: { contextId: string; planId: string; sessionTasksEnabled: boolean },
+  ): Promise<void> {
+    this.clarificationRuns.begin(plan.contextId, sessionId, profile, () => this.sessionMap.get(sessionId))
+    try {
+      await runMcpCredentials.issue({
+        sessionId,
+        contextId: plan.contextId,
+        profile,
+        agentId: 'bridge',
+        isActive: () => this.taskPlanRuns.isActive(plan.contextId, profile),
+      }, { contextLookup: true })
+    } catch (err) {
+      logger.warn(
+        '[chat-run-socket] 接回 Bridge 运行时重签 MCP 凭证失败，会话 %s，画像 %s，计划上下文 %s，原因: %s',
+        sessionId, profile, plan.contextId, err instanceof Error ? err.stack || err.message : String(err),
+      )
+    }
+  }
+
+  /** 本轮所属的 Studio 账号：优先当前请求绑定的账号，其次会话记录的所有者。 */
+  private bridgeRunAccountId(sessionId: string, profile: string): number | undefined {
+    try {
+      return providerAccountId(profile)
+    } catch {
+      const owner = Number(getSession(sessionId)?.studio_user_id)
+      return Number.isSafeInteger(owner) && owner > 0 ? owner : undefined
     }
   }
 
@@ -1455,6 +1532,84 @@ export class ChatRunSocket {
       }
     })
 
+    socket.on('subagent.stop', async (
+      data: { session_id?: string; subagent_id?: string; force?: boolean },
+      ack?: (result: { ok: boolean; subagent_id?: string; stopped?: boolean; error?: string }) => void,
+    ) => {
+      const sessionId = String(data?.session_id || '').trim()
+      const subagentId = String(data?.subagent_id || '').trim()
+      if (!sessionId || !subagentId) {
+        ack?.({ ok: false, error: '缺少 session_id 或 subagent_id' })
+        return
+      }
+      let profile: string
+      try {
+        profile = requireSocketSessionAccess(sessionId)
+      } catch (err) {
+        ack?.({ ok: false, error: err instanceof Error ? err.message : '无权访问该会话' })
+        return
+      }
+      try {
+        const state = await this.sessionStateForBackground(sessionId)
+        const targetProfile = state?.profile || profile || 'default'
+        const result = await this.bridge.stopSubagent(sessionId, subagentId, targetProfile, data?.force === true)
+        const timestamp = Date.now() / 1000
+        if (state) {
+          state.backgroundTasks = state.backgroundTasks || {}
+          const previousTask = state.backgroundTasks[subagentId] || {}
+          const settledTask = {
+            ...previousTask,
+            subagent_id: subagentId,
+            runtime: previousTask.runtime || (subagentId.startsWith('pi:') ? 'pi' : 'hermes'),
+            status: 'interrupted',
+            last_event: 'subagent.complete',
+            updated_at: timestamp,
+            completed_at: timestamp,
+          }
+          state.backgroundTasks[subagentId] = settledTask
+          if (state.backgroundDelegations?.[subagentId]) {
+            state.backgroundDelegations[subagentId] = {
+              ...state.backgroundDelegations[subagentId],
+              status: 'interrupted',
+              updatedAt: Date.now(),
+            }
+            persistHermesBackgroundResult(sessionId, state, subagentId, settledTask)
+          }
+          const returnedEvents = Array.isArray(result?.events) && result.events.length > 0
+            ? result.events
+            : [{ ...settledTask, event: 'subagent.complete', timestamp }]
+          for (const rawEvent of returnedEvents) {
+            const eventName = String(rawEvent.event || 'subagent.complete')
+            this.emitExternalEvent(sessionId, eventName, {
+              ...rawEvent,
+              event: eventName,
+              profile: targetProfile,
+              background: true,
+            })
+          }
+          const pending = this.backgroundPendingCount(state, sessionId)
+          this.emitExternalEvent(sessionId, 'delegation.updated', {
+            event: 'delegation.updated',
+            profile: targetProfile,
+            delegation_id: subagentId,
+            status: 'interrupted',
+            delivery_status: 'cancelled',
+            background_pending: pending,
+          })
+          this.sessionStateSync.observe('delegation.updated', {
+            session_id: sessionId,
+            background_pending: pending,
+          })
+        }
+        logger.info('[chat-run-socket] 已停止后台子任务 %s，会话 %s，profile %s', subagentId, sessionId, targetProfile)
+        ack?.({ ok: true, subagent_id: subagentId, stopped: Boolean(result?.stopped ?? true) })
+      } catch (err) {
+        const message = err instanceof Error ? err.message : String(err)
+        logger.warn(err, '[chat-run-socket] 停止后台子任务 %s 失败，会话 %s，原因: %s', subagentId, sessionId, message)
+        ack?.({ ok: false, subagent_id: subagentId, error: message })
+      }
+    })
+
     const authorizeAndAnswerPersonInteraction = async (sessionId: string, kind: 'approval' | 'clarify', id: string, value: string) => {
       const approval = kind === 'approval'
       if (sessionId.startsWith('person-task-')) {
@@ -2022,6 +2177,7 @@ export class ChatRunSocket {
         : getSystemPrompt(undefined, { source, mcpCapabilities })
 
       const onEvent = (event: string, payload: any) => {
+        if (data.session_id && event === 'run.started') this.registerBridgeRun(data.session_id, payload?.run_id, profile, source, planContext)
         if (data.session_id) this.observeQueueInsertionRunEvent(data.session_id, event, payload)
         if (data.session_id) this.finishTaskPlanRun(data.session_id, event, payload, planContext)
         observeChatRunWebhookEvent({
@@ -2216,6 +2372,23 @@ export class ChatRunSocket {
     for (const rawEvent of poll.events || []) {
       const event = String(rawEvent.event || '')
       if (!event.startsWith('subagent.')) continue
+      if (event === 'subagent.complete') {
+        const subagentId = String(rawEvent.subagent_id || '').trim()
+        if (subagentId && state.backgroundDelegations?.[subagentId]) {
+          const rawStatus = String(rawEvent.status || 'completed').toLowerCase()
+          const nextStatus = rawStatus === 'interrupted' || rawStatus === 'cancelled'
+            ? 'interrupted'
+            : rawStatus === 'failed' || rawStatus === 'error'
+              ? 'failed'
+              : 'completed'
+          state.backgroundDelegations[subagentId] = {
+            ...state.backgroundDelegations[subagentId],
+            status: nextStatus,
+            updatedAt: Date.now(),
+          }
+          persistHermesBackgroundResult(poll.session_id, state, subagentId, rawEvent)
+        }
+      }
       this.emitExternalEvent(poll.session_id, event, {
         ...rawEvent,
         event,
@@ -2422,7 +2595,10 @@ export class ChatRunSocket {
     if (!state) {
       state = await loadSessionStateFromDb(sid, this.sessionMap)
       this.sessionMap.set(sid, state)
-    } else {
+    } else if (!(state.isWorking && state.bridgeRunPollMarker && state.bridgeRunPollMarker === state.activeRunMarker)) {
+      // 运行中且有存活消费者的会话跳过新鲜度检查：Hermes 边跑边写 state.db，条数领先是正常现象，
+      // 内存状态由流式消费者持续更新。此时重载会替换 SessionState，原消费循环被判为过期并按
+      // 「正常结束」收尾（任务计划停在未完成、本轮 MCP 凭证被吊销），运行再以 cli_resume 重新挂接。
       // Freshness check: desktop keeps appending to the session's profile
       // state.db while a cached SessionState here stays frozen — resume would
       // keep serving the stale snapshot until process restart. One cheap COUNT
@@ -2522,13 +2698,20 @@ export class ChatRunSocket {
     logger.info('[chat-run-socket] socket %s resumed session %s (working: %s, messages: %d, app cache: %s)',
       socket.id, sid, state.isWorking, state.messages.length,
       appMessagePage ? (appMessagePage.messagesCached ? 'hit' : 'miss') : 'n/a')
+
+    // 切入 Hermes 会话时顺手触发一次后台子任务轮询，确保刷新/切换后立刻同步运行中的 pi 工人
+    if (isHermesWorkerBackedSession(sessionDetail || { source: state.source })) {
+      this.backgroundActivityGraceUntil = Math.max(this.backgroundActivityGraceUntil, Date.now() + 15_000)
+      void this.pollBackgroundWork()
+    }
   }
 
   private async reattachBridgeRun(socket: Socket, sid: string, state: SessionState) {
     const session = getSession(sid)
     const source = state.source || session?.source
     if (!isHermesWorkerBackedSession({ source, agent: state.pluginAgent?.id || session?.agent, agent_session_id: session?.agent_session_id })) return
-    const profile = session?.profile || currentProfileFromSocket(socket)
+    // 后台接回没有真实连接，画像以会话记录和登记簿为准。
+    const profile = session?.profile || findBridgeRun(sid)?.profile || currentProfileFromSocket(socket)
     const previousRunId = state.runId
     const previousRunMarker = state.activeRunMarker
     let pollKey: string | undefined
@@ -2540,10 +2723,34 @@ export class ChatRunSocket {
       if (state.bridgeRunPollMarker && state.bridgeRunPollMarker === state.activeRunMarker) return
       const running = status.running === true
       const currentRunId = typeof status.current_run_id === 'string' ? status.current_run_id : ''
+      // 登记簿记着 Studio 重启前这一轮的本轮标记、计划凭证和续读位置。
+      let registered = findBridgeRun(sid)
+      if (registered && running && currentRunId && registered.runId !== currentRunId) {
+        // 同一会话已经在跑更新的一轮，旧登记作废。
+        forgetBridgeRun(sid)
+        registered = undefined
+      }
+      // 运行在 Studio 停机期间跑完：内存里没有它，但登记簿记得，照样把收尾输出取回来。
+      const finishedOffline = !running && !state.isWorking && registered ? registered.runId : undefined
       // Recover terminal output as well as running output when a cached run has
       // lost its consumer. Unknown run ids become run.failed in resumeBridgeRun.
-      const runId = running && currentRunId ? currentRunId : state.isWorking ? previousRunId : undefined
+      const runId = running && currentRunId ? currentRunId : state.isWorking ? previousRunId : finishedOffline
       if (!runId) return
+      if (registered && registered.runId !== runId) registered = undefined
+      if (finishedOffline && registered) {
+        try {
+          await this.bridge.getResult(finishedOffline, { timeoutMs: 3000 })
+        } catch (err) {
+          // Agent Bridge 已经不认识这个运行（Bridge 自身重启过），没有可取回的输出。
+          logger.warn(
+            '[chat-run-socket] 登记的 Bridge 运行已不存在，按已中断处理；会话 %s，运行 %s，画像 %s，原因: %s',
+            sid, finishedOffline, profile, err instanceof Error ? err.stack || err.message : String(err),
+          )
+          this.settleLostBridgeRun(registered)
+          return
+        }
+        if (this.sessionMap.get(sid) !== state || state.runId !== previousRunId || state.activeRunMarker !== previousRunMarker) return
+      }
       pollKey = `${sid}:${runId}`
       if (this.bridgeResumePolls.has(pollKey)) return
       this.bridgeResumePolls.add(pollKey)
@@ -2551,12 +2758,13 @@ export class ChatRunSocket {
         // The bridge does not expose the original start in its lightweight
         // status response. Use one shared server-side fallback for every
         // client attaching after this Web UI process discovers the run.
-        state.runStartedAt = Date.now()
+        state.runStartedAt = registered?.startedAt || Date.now()
       }
       state.isWorking = true
       state.isAborting = state.isAborting === true
       state.runId = runId
-      state.activeRunMarker = undefined
+      // 沿用原来的本轮标记：消息、任务计划、用量都按它归到同一轮，不会被拆成两轮。
+      state.activeRunMarker = registered?.runMarker
       state.profile = profile
       state.source = source === 'global_agent'
         ? 'global_agent'
@@ -2566,6 +2774,22 @@ export class ChatRunSocket {
           ? 'workflow'
           : 'cli'
       state.events = []
+      const resumeFrom = registered?.resume
+      const planContextId = registered?.plan?.contextId
+      if (registered) {
+        if (registered.queue?.length && !state.queue.length) state.queue = registered.queue as QueuedRun[]
+        // 续读位置与排队消息只在重启后第一次接回时有效，之后以内存状态为准。
+        consumeBridgeRunHandover(sid)
+        if (registered.plan) {
+          this.taskPlanRuns.restore(
+            registered.plan, sid, profile, registered.runMarker,
+            () => this.sessionMap.get(sid), findTaskPlanForRun(sid, registered.runMarker),
+          )
+          // 任务计划与澄清的进程内绑定、以及 contextLookup MCP 凭证都随旧进程消失；
+          // 模型手里的 context_id 不变，必须在这里按原身份重建，否则 update_plan / clarify 会 401/409。
+          await this.restoreBridgeRunInteraction(sid, profile, registered.plan)
+        }
+      }
       const instructions = this.resumeInstructionsForSession(sid)
       void resumeBridgeRun(
         this.nsp,
@@ -2579,9 +2803,10 @@ export class ChatRunSocket {
           provider: session?.provider,
           workspace: session?.workspace,
           source,
+          resumeFrom,
           onEvent: (event, payload) => {
             this.observeQueueInsertionRunEvent(sid, event, payload)
-            this.finishTaskPlanRun(sid, event, payload)
+            this.finishTaskPlanRun(sid, event, payload, planContextId)
             observeChatRunWebhookEvent({
               event,
               sessionId: sid,
@@ -2598,7 +2823,19 @@ export class ChatRunSocket {
       ).finally(() => {
         if (pollKey) this.bridgeResumePolls.delete(pollKey!)
       })
-      logger.info('[chat-run-socket] reattached running bridge run %s for session %s', runId, sid)
+      // 没有登记的运行（登记功能上线前启动的，或登记丢失的）现在补登记，下次重启也能接回。
+      if (!registered && state.activeRunMarker) {
+        rememberBridgeRun({
+          sessionId: sid, runId, runMarker: state.activeRunMarker, profile, userId: this.bridgeRunAccountId(sid, profile),
+          source: String(source || 'cli'), startedAt: state.runStartedAt || Date.now(),
+        })
+      }
+      logger.info(
+        '[chat-run-socket] 已接回 Bridge 运行 %s，会话 %s，画像 %s，本轮标记 %s，%s，%s',
+        runId, sid, profile, state.activeRunMarker,
+        resumeFrom ? `从读取位置 ${resumeFrom.cursor}/${resumeFrom.eventCursor} 精确续读` : '按快照文本对齐续读',
+        finishedOffline ? '运行已在 Studio 停机期间结束，仅取回收尾输出' : '运行仍在进行',
+      )
     } catch (err) {
       if (pollKey) this.bridgeResumePolls.delete(pollKey)
       if (this.sessionMap.get(sid) !== state || state.runId !== previousRunId || state.activeRunMarker !== previousRunMarker) return
@@ -2624,6 +2861,176 @@ export class ChatRunSocket {
       }
       this.emitToSession(socket, sid, 'run.reattach_failed', payload)
     }
+  }
+
+  /**
+   * 某个画像（不传则全部）在 Agent Bridge 里还有多少 Hermes 工作：运行中的会话，以及未结束或
+   * 未回传结果的后台任务。回收 Bridge 运行时之前用它判断是否空闲。
+   */
+  hermesWorkInProgress(profile?: string): { runs: number; background: number; unknown: boolean } {
+    let runs = 0
+    for (const record of listBridgeRuns()) {
+      if (!profile || record.profile === profile) runs += 1
+    }
+    let background = 0
+    for (const [sessionId, state] of this.sessionMap) {
+      let pending = 0
+      for (const item of Object.values(state.backgroundDelegations || {})) {
+        if (item.status === 'running' || item.status === 'delivering') pending += 1
+      }
+      for (const task of Object.values(state.backgroundTasks || {})) {
+        if (task.status === 'running' && task.runtime !== 'ekko') pending += 1
+      }
+      if (!pending) continue
+      if (profile && (state.profile || getSession(sessionId)?.profile || 'default') !== profile) continue
+      background += pending
+    }
+    // 启动后的第一次后台轮询完成前，后台任务状态还没从 Bridge 恢复回来。
+    return { runs, background, unknown: this.backgroundRecoveryNeeded }
+  }
+
+  /** 登记的运行在 Agent Bridge 里已经不存在：注销登记，并把它留下的任务计划定格为已中断。 */
+  private settleLostBridgeRun(record: BridgeRunRecord) {
+    forgetBridgeRun(record.sessionId)
+    if (!record.plan) return
+    try {
+      this.taskPlanRuns.restore(
+        record.plan, record.sessionId, record.profile, record.runMarker,
+        () => this.sessionMap.get(record.sessionId), findTaskPlanForRun(record.sessionId, record.runMarker),
+      )
+      this.taskPlanRuns.finish(record.plan.contextId, 'interrupted')
+    } catch (err) {
+      logger.warn(
+        '[chat-run-socket] 已丢失的 Bridge 运行的任务计划收尾失败，会话 %s，本轮标记 %s，计划 %s，原因: %s',
+        record.sessionId, record.runMarker, record.plan.planId, err instanceof Error ? err.stack || err.message : String(err),
+      )
+    }
+  }
+
+  /**
+   * Studio 启动后调用：把登记在册的 Bridge 运行逐个接回，不依赖是否有人打开会话页面。
+   * 接回后输出继续落库、任务计划继续可更新、排队消息在本轮结束后照常执行。
+   */
+  recoverBridgeRuns(): void {
+    const records = listBridgeRuns()
+    if (!records.length) return
+    logger.info('[chat-run-socket] 开始接回 Studio 重启前仍在运行的 Bridge 会话，共 %d 个', records.length)
+    for (const record of records) void this.recoverBridgeRun(record)
+  }
+
+  private recoverBridgeRun(record: BridgeRunRecord): Promise<void> {
+    // 后台接回没有用户连接：以本轮所属账号的身份执行，后续的输出读取、排队消息都继承这个身份。
+    const userId = record.userId ?? this.bridgeRunAccountId(record.sessionId, record.profile)
+    if (!userId) {
+      logger.warn(
+        '[chat-run-socket] 无法确定 Bridge 运行所属的 Studio 账号，跳过后台接回；会话 %s，运行 %s，画像 %s；登记保留，用户打开该会话时接回',
+        record.sessionId, record.runId, record.profile,
+      )
+      return Promise.resolve()
+    }
+    return withProviderAccount(userId, () => this.recoverBridgeRunAs(record), record.profile)
+  }
+
+  private async recoverBridgeRunAs(record: BridgeRunRecord) {
+    const sid = record.sessionId
+    const maxAttempts = 20
+    for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+      if (this.closing) return
+      const current = findBridgeRun(sid)
+      // 已到终态、已判定丢失或已被同会话的新一轮取代。
+      if (!current || current.runId !== record.runId) return
+      try {
+        let state = this.sessionMap.get(sid)
+        if (!state) {
+          state = await loadSessionStateFromDb(sid, this.sessionMap)
+          this.sessionMap.set(sid, state)
+        }
+        await this.reattachBridgeRun(this.socketForBackgroundRun(sid), sid, state)
+        const attached = this.sessionMap.get(sid)
+        if (attached?.isWorking && attached.runId === record.runId) return
+        if (!findBridgeRun(sid)) return
+      } catch (err) {
+        logger.warn(
+          '[chat-run-socket] 接回 Bridge 运行失败，会话 %s，运行 %s，画像 %s，第 %d/%d 次尝试，原因: %s',
+          sid, record.runId, record.profile, attempt, maxAttempts, err instanceof Error ? err.stack || err.message : String(err),
+        )
+      }
+      // Agent Bridge 可能还在启动或重新接管，稍后重试。
+      await new Promise(resolve => setTimeout(resolve, 3000))
+    }
+    logger.warn(
+      '[chat-run-socket] 多次尝试后仍未接回 Bridge 运行，会话 %s，运行 %s，画像 %s；登记保留，用户打开该会话时会再次尝试接回',
+      sid, record.runId, record.profile,
+    )
+  }
+
+  /**
+   * Studio 关闭且保留 Agent Bridge 时调用：让每个运行的输出读取循环停在分片边界，
+   * 把已收到的文本落库，再把读取位置、排队消息写进登记簿，交给下一个 Studio 进程。
+   */
+  private async handOverBridgeRuns(): Promise<void> {
+    const live: Array<{ record: BridgeRunRecord; state: SessionState }> = []
+    for (const record of listBridgeRuns()) {
+      // 即使当前没有读取循环，运行也还在 Bridge 里，计划保持进行中，由新进程判断去留。
+      this.preservedBridgeSessions.add(record.sessionId)
+      const state = this.sessionMap.get(record.sessionId)
+      if (!state?.isWorking || state.runId !== record.runId) continue
+      state.bridgeDetached = true
+      live.push({ record, state })
+    }
+    const deadline = Date.now() + 3000
+    while (Date.now() < deadline && live.some(entry => entry.state.bridgeChunkInFlight)) {
+      await new Promise(resolve => setTimeout(resolve, 20))
+    }
+    const handovers = new Map<string, { resume?: BridgeRunRecord['resume']; queue?: unknown[] }>()
+    for (const { record, state } of live) {
+      const sid = record.sessionId
+      const queue: QueuedRun[] = []
+      for (const item of state.queue) {
+        if (this.isRestartSafeQueuedRun(item)) queue.push(item)
+        else logger.warn('[chat-run-socket] 排队消息无法跨 Studio 重启保留，会话 %s，队列项 %s（带有进程内回调或一次性凭证）', sid, item.queue_id)
+      }
+      const point = state.bridgeResumePoint
+      if (state.bridgeChunkInFlight || !point || state.activeRunMarker !== record.runMarker) {
+        logger.warn(
+          '[chat-run-socket] Bridge 运行没有可用的精确续读位置，重启后改按快照文本对齐；会话 %s，运行 %s，分片处理中 %s，本轮标记 %s/%s',
+          sid, record.runId, state.bridgeChunkInFlight === true, state.activeRunMarker, record.runMarker,
+        )
+        handovers.set(sid, { queue })
+        continue
+      }
+      try {
+        // 读取位置之前的文本必须都在数据库里，新进程才不需要重放。
+        flushBridgePendingToDb(state, sid, record.runMarker)
+      } catch (err) {
+        logger.warn(
+          '[chat-run-socket] 关闭前写入 Bridge 运行的未落库文本失败，重启后改按快照文本对齐；会话 %s，运行 %s，原因: %s',
+          sid, record.runId, err instanceof Error ? err.stack || err.message : String(err),
+        )
+        handovers.set(sid, { queue })
+        continue
+      }
+      handovers.set(sid, {
+        queue,
+        resume: {
+          cursor: point.cursor,
+          eventCursor: point.eventCursor,
+          output: state.bridgeOutput || point.output,
+          pendingMarkup: state.bridgePendingToolCallMarkup || undefined,
+          toolCounter: state.bridgeToolCounter,
+          pendingTools: state.bridgePendingTools?.length ? state.bridgePendingTools.map(tool => ({ ...tool })) : undefined,
+        },
+      })
+    }
+    const total = sealBridgeRunsForShutdown(handovers)
+    logger.info('[chat-run-socket] Studio 关闭，%d 个 Bridge 运行留在 Agent Bridge 继续执行，其中 %d 个带读取循环交接', total, live.length)
+  }
+
+  /** 只有纯数据的用户排队消息能写盘；带进程内回调、后台回执认领或一次性密钥的不保留。 */
+  private isRestartSafeQueuedRun(item: QueuedRun): boolean {
+    return !item.authorize && !item.personDelivery && !item.personStageDelivery
+      && !item.backgroundDelegationId && !item.backgroundClaimId && !item.backgroundContinuationContext
+      && !item.apiKey && !item.api_key
   }
 
   private resumeInstructionsForSession(sessionId: string): string {
@@ -3909,13 +4316,23 @@ export class ChatRunSocket {
     return user.role === 'super_admin' || userCanAccessProfile(user.id, profile)
   }
 
-  /** Close all active upstream response streams */
-  async close() {
+  /**
+   * Close all active upstream response streams.
+   * preserveBridgeRuns：Agent Bridge 在 Studio 退出后继续运行时为 true，Hermes 会话不做中断收尾，交给新进程接回。
+   */
+  async close(options: { preserveBridgeRuns?: boolean } = {}) {
     if (this.closing) return
     this.closing = true
     this.stopUsageUpdates()
     this.stopPersonUpdates()
     this.sessionStateSync.close()
+    if (options.preserveBridgeRuns) {
+      try {
+        await this.handOverBridgeRuns()
+      } catch (err) {
+        logger.warn('[chat-run-socket] 关闭前交接 Bridge 运行失败，重启后改按快照文本对齐接回，原因: %s', err instanceof Error ? err.stack || err.message : String(err))
+      }
+    }
     for (const sessionId of this.sessionMap.keys()) this.finishTaskPlanRun(sessionId, 'abort.completed')
     if (this.backgroundPollTimer) {
       clearInterval(this.backgroundPollTimer)

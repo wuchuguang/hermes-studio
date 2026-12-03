@@ -1,7 +1,7 @@
 import { execFileSync, spawn, type ChildProcess } from 'child_process'
 import { existsSync } from 'fs'
 import { createConnection, createServer } from 'net'
-import { isAbsolute, join, resolve } from 'path'
+import { dirname, isAbsolute, join, resolve } from 'path'
 import { logger } from '../../../studio/public/logging'
 import { config } from '../../../studio/public/config'
 import { OPENROUTER_APP_HEADERS } from '../../../studio/public/openrouter-attribution'
@@ -295,6 +295,11 @@ function bridgeScriptPath(): string {
     throw new Error(`agent bridge Python script not found. Tried: ${candidates.join(', ')}`)
   }
   return found
+}
+
+/** Bridge Python 源码所在目录；用于比对运行中的 Bridge 是否还是当前代码。 */
+export function agentBridgePythonDir(): string {
+  return dirname(bridgeScriptPath())
 }
 
 function isTcpEndpoint(endpoint: string): boolean {

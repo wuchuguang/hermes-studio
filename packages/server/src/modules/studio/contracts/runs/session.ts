@@ -169,6 +169,12 @@ export interface SessionState {
   activeRunMarker?: string
   /** Generation owned by a live Hermes output consumer, including finalization. */
   bridgeRunPollMarker?: string
+  /** 输出读取循环已完整处理到的 Bridge 位置；Studio 关闭时把缓冲落库后，新进程从这里续读。 */
+  bridgeResumePoint?: { cursor: number; eventCursor: number; output: string }
+  /** 输出读取循环正在处理一个分片；关闭流程等它处理完再记录续读位置。 */
+  bridgeChunkInFlight?: boolean
+  /** Studio 正在关闭且保留 Bridge 运行：读取循环停在分片边界，不做收尾，等新进程接回。 */
+  bridgeDetached?: boolean
   profile?: string
   inputTokens?: number
   outputTokens?: number

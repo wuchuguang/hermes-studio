@@ -687,6 +687,21 @@ export class AgentBridgeClient {
     })
   }
 
+  stopSubagent(
+    sessionId: string,
+    subagentId: string,
+    profile?: string,
+    force = false,
+  ): Promise<AgentBridgeResponse> {
+    return this.request({
+      action: 'stop_subagent',
+      session_id: sessionId,
+      subagent_id: subagentId,
+      ...(force ? { force: true } : {}),
+      ...(profile ? { profile } : {}),
+    })
+  }
+
   requestBoundaryInterrupt(
     sessionId: string,
     expectedRunId?: string,

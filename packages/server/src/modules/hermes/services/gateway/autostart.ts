@@ -8,7 +8,7 @@ import { logger } from '../../../studio/public/logging'
 import { getHermesBaseDir, getProfileDir, listProfileNamesFromDisk } from '../profiles/profile'
 import { parseGatewayStatusesFromProfileList } from '../profiles/profile-list-parser'
 import { execHermesWithBin } from '../runtime/process'
-import { retireManagedGatewayForProfile, startGatewayRunManaged } from './runner'
+import { retireManagedGatewayForProfile, superviseRunningGateway, startGatewayRunManaged } from './runner'
 
 const execFileAsync = promisify(execFile)
 const GATEWAY_RUNTIME_FILES = ['gateway.pid', 'gateway.lock', 'gateway_state.json'] as const
@@ -628,11 +628,31 @@ export async function startGatewayForProfile(
   }
 }
 
+export function readGatewayStateStartedAt(profileDir: string): number | undefined {
+  try {
+    const statePath = join(profileDir, 'gateway_state.json')
+    if (!existsSync(statePath)) return undefined
+    const data = JSON.parse(readFileSync(statePath, 'utf-8'))
+    const st = typeof data?.start_time === 'number' ? data.start_time : Number(data?.start_time)
+    if (!Number.isFinite(st) || st <= 0) return undefined
+    return Math.round(st * 10) // gateway_state start_time is centiseconds since epoch -> ms
+  } catch {
+    return undefined
+  }
+}
+
+export async function getGatewayStartedAtForProfile(profile: string): Promise<number | undefined> {
+  const { gatewayAutoStart } = await readAppConfig()
+  const target = resolveGatewayTargetProfile(profile, shouldUseUnifiedGatewayManagement(gatewayAutoStart))
+  return readGatewayStateStartedAt(getProfileDir(target.targetProfile))
+}
+
 export async function getGatewayRuntimeStatusForProfile(profile: string): Promise<{
   running: boolean
   profile: string
   targetProfile?: string
   unified?: boolean
+  started_at?: number
 }> {
   const hermesBin = resolveHermesBin()
   const { gatewayAutoStart } = await readAppConfig()
@@ -641,22 +661,123 @@ export async function getGatewayRuntimeStatusForProfile(profile: string): Promis
   const running = await isGatewayRunningForProfile(hermesBin, profileDir)
   return {
     running,
+    started_at: readGatewayStateStartedAt(profileDir),
     profile: target.requestedProfile,
     targetProfile: target.targetProfile,
     unified: target.unified,
   }
 }
 
-export async function restartGatewayForProfile(profile: string): Promise<{
+/** 网关自己写的运行状态：进程号，以及手上还有多少工作（会话轮次、后台任务）。 */
+function readGatewayLiveState(profileDir: string): { pid: number; activeWork: number } | null {
+  try {
+    const data = JSON.parse(readFileSync(join(profileDir, 'gateway_state.json'), 'utf-8'))
+    const pid = typeof data?.pid === 'number' ? data.pid : parseInt(String(data?.pid || ''), 10)
+    const state = String(data?.gateway_state || '').toLowerCase()
+    if (!Number.isFinite(pid) || pid <= 0 || !isProcessAlive(pid)) return null
+    if (state !== 'running' && state !== 'draining') return null
+    const listed = Array.isArray(data?.active_work) ? data.active_work.length : 0
+    const agents = Number(data?.active_agents)
+    return { pid, activeWork: Math.max(listed, Number.isFinite(agents) && agents > 0 ? agents : 0) }
+  } catch {
+    return null
+  }
+}
+
+const GRACEFUL_RESTART_WAIT_MS = 20_000
+
+/**
+ * 不中断会话的网关重启：给网关发 SIGUSR1，它照常服务，等手上的会话和后台任务全部结束才退出重启。
+ * 返回 'restarted'（已空闲并退出，等待新进程就绪）、'pending'（还有工作在进行，已预约空闲后重启），
+ * 或 null（网关没在运行、平台不支持该信号、信号发送失败——由调用方走直接重启）。
+ */
+async function requestGracefulGatewayRestart(
+  hermesBin: string,
+  profile: string,
+  profileDir: string,
+): Promise<{ outcome: 'restarted' | 'pending'; activeWork: number } | null> {
+  // Windows 没有 SIGUSR1，Hermes 在该平台也只支持 停止 + 启动。
+  if (process.platform === 'win32') return null
+  const live = readGatewayLiveState(profileDir)
+  if (!live) return null
+  // 网关退出后必须有人拉起：托管模式由本进程看护（含 Studio 重启时保留下来的网关），服务模式由系统服务拉起。
+  if (shouldUseManagedGatewayRun()) superviseRunningGateway(hermesBin, profileDir, live.pid)
+  try {
+    process.kill(live.pid, 'SIGUSR1')
+  } catch (err) {
+    logger.warn(
+      '[gateway-autostart] 向网关发送空闲后重启信号失败，改用直接重启；画像 %s，画像目录 %s，pid %s，原因: %s',
+      profile, profileDir, live.pid, err instanceof Error ? err.stack || err.message : String(err),
+    )
+    return null
+  }
+  logger.info('[gateway-autostart] 已请求网关空闲后重启，画像 %s，画像目录 %s，pid %s，进行中的工作 %d 项', profile, profileDir, live.pid, live.activeWork)
+  const deadline = Date.now() + GRACEFUL_RESTART_WAIT_MS
+  while (Date.now() < deadline) {
+    if (!isProcessAlive(live.pid)) return { outcome: 'restarted', activeWork: 0 }
+    await new Promise(resolve => setTimeout(resolve, 300))
+  }
+  const activeWork = readGatewayLiveState(profileDir)?.activeWork ?? live.activeWork
+  logger.info(
+    '[gateway-autostart] 网关仍有工作在进行，已预约空闲后自动重启，期间照常服务；画像 %s，画像目录 %s，pid %s，进行中的工作 %d 项',
+    profile, profileDir, live.pid, activeWork,
+  )
+  return { outcome: 'pending', activeWork }
+}
+
+export async function restartGatewayForProfile(profile: string, opts: { force?: boolean } = {}): Promise<{
   running: boolean
   profile: string
   targetProfile?: string
   unified?: boolean
+  started_at?: number
+  /** true：网关还有会话在进行，已预约空闲后自动重启，当前仍是旧进程在服务。 */
+  restart_pending?: boolean
+  /** 预约重启时网关手上的工作数。 */
+  active_work?: number
+  /** true：走了停止+启动，进行中的网关会话会被打断。 */
+  hard_cut?: boolean
+  /** 硬切原因：强制、Windows 无 SIGUSR1、或空闲信号不可用后的兜底。 */
+  hard_cut_reason?: 'forced' | 'windows' | 'signal_unavailable'
 }> {
   const hermesBin = resolveHermesBin()
   const { gatewayAutoStart } = await readAppConfig()
   const target = resolveGatewayTargetProfile(profile, shouldUseUnifiedGatewayManagement(gatewayAutoStart))
   const profileDir = getProfileDir(target.targetProfile)
+  const describe = (extra: {
+    restart_pending?: boolean
+    active_work?: number
+    hard_cut?: boolean
+    hard_cut_reason?: 'forced' | 'windows' | 'signal_unavailable'
+  } = {}) => ({
+    running: true,
+    started_at: readGatewayStateStartedAt(profileDir),
+    profile: target.requestedProfile,
+    targetProfile: target.targetProfile,
+    unified: target.unified,
+    ...extra,
+  })
+
+  // 默认不打断网关里正在进行的会话；只有明确要求强制时才直接 停止 + 启动。
+  let hardCutReason: 'forced' | 'windows' | 'signal_unavailable' | undefined = opts.force
+    ? 'forced'
+    : process.platform === 'win32'
+      ? 'windows'
+      : undefined
+  if (!opts.force) {
+    const graceful = await requestGracefulGatewayRestart(hermesBin, target.targetProfile, profileDir)
+    if (graceful?.outcome === 'pending') return describe({ restart_pending: true, active_work: graceful.activeWork })
+    if (graceful?.outcome === 'restarted') {
+      if (await waitForGatewayRunning(hermesBin, target.targetProfile, profileDir)) return describe()
+      logger.warn(
+        '[gateway-autostart] 网关空闲退出后没有被重新拉起，改为直接启动；画像 %s，画像目录 %s',
+        target.targetProfile, profileDir,
+      )
+      hardCutReason = 'signal_unavailable'
+    } else if (!graceful) {
+      hardCutReason = process.platform === 'win32' ? 'windows' : 'signal_unavailable'
+    }
+  }
   await stopGatewayForProfile(hermesBin, target.targetProfile, profileDir)
 
   try {
@@ -674,12 +795,10 @@ export async function restartGatewayForProfile(profile: string): Promise<{
 
   const running = await waitForGatewayRunning(hermesBin, target.targetProfile, profileDir)
   if (!running) throw new Error('Hermes gateway start completed but gateway did not report running within timeout')
-  return {
-    running,
-    profile: target.requestedProfile,
-    targetProfile: target.targetProfile,
-    unified: target.unified,
-  }
+  return describe({
+    hard_cut: true,
+    hard_cut_reason: hardCutReason || (opts.force ? 'forced' : 'signal_unavailable'),
+  })
 }
 
 export async function ensureProfileGatewaysRunning(): Promise<void> {
@@ -721,6 +840,9 @@ export async function ensureProfileGatewaysRunning(): Promise<void> {
       : await isGatewayRunningForProfile(hermesBin, profileDir)
     if (running) {
       logger.info('[gateway-autostart] gateway already running profile=%s home=%s status=%s', profile, profileDir, status || 'status-check')
+      // Studio 重启时保留下来的网关没有子进程句柄：接管看护，它以后退出（崩溃或空闲后重启）仍会被拉起。
+      const live = shouldUseManagedGatewayRunForAutostart() ? readGatewayLiveState(profileDir) : null
+      if (live) superviseRunningGateway(hermesBin, profileDir, live.pid)
       continue
     }
 

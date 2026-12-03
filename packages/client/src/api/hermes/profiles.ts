@@ -42,6 +42,15 @@ export interface ProfileRuntimeStatus {
     targetProfile?: string
     unified?: boolean
     pid?: number
+    started_at?: number
+    /** 网关还有会话在进行，已预约空闲后自动重启；当前仍是原进程在服务。 */
+    restart_pending?: boolean
+    /** 预约重启时网关手上的工作数。 */
+    active_work?: number
+    /** true：走了停止+启动，进行中的网关会话会被打断。 */
+    hard_cut?: boolean
+    /** 硬切原因：强制、Windows 无 SIGUSR1、或空闲信号不可用后的兜底。 */
+    hard_cut_reason?: 'forced' | 'windows' | 'signal_unavailable'
     port?: number
     host?: string
     url?: string

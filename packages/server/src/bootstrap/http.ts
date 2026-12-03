@@ -35,7 +35,7 @@ import {
 } from '../modules/studio/services/group-chat/agent-relay'
 import { ChatRunSocket } from '../modules/studio/sockets/chat-run'
 import { startChatWebhookDispatcher } from '../modules/studio/services/webhooks'
-import { getAgentBridgeManager, startAgentBridgeManager } from '../modules/hermes/services/bridge'
+import { agentBridgePythonDir, getAgentBridgeManager, getBridgeRecycler, startAgentBridgeManager } from '../modules/hermes/services/bridge'
 import { HermesSkillInjector } from '../modules/hermes/services/skills/injector'
 import { injectBundledMcpServer } from '../modules/hermes/services/mcp/studio-autoinject'
 import { ensureProfileGatewaysRunning } from '../modules/hermes/services/gateway/autostart'
@@ -466,7 +466,9 @@ export async function bootstrap() {
   // Refresh once on every startup; context and cost lookups can use the disk cache immediately.
   void refreshModelCatalog(true)
   const { interruptOrphanedTaskPlans } = await import('../modules/studio/repositories/task-plan-store')
-  interruptOrphanedTaskPlans()
+  const { listBridgeRuns } = await import('../modules/studio/services/chat-run/bridge-run-registry')
+  // Agent Bridge 可以跨 Studio 重启存活：登记在册的 Hermes 运行还在跑，它们的计划不算孤儿。
+  interruptOrphanedTaskPlans(listBridgeRuns())
   startChatWebhookDispatcher()
   console.log('[bootstrap] all stores initialized')
 
@@ -706,6 +708,16 @@ export async function bootstrap() {
     await startRuntimeServicesAfterListen(hermesAgentAvailable)
   }
   if (shutdownRequested) return
+  // Agent Bridge 已就绪：把 Studio 重启前仍在运行的 Hermes 会话接回来。
+  chatRunServer.recoverBridgeRuns()
+  if (agentBridgeManager) {
+    const activeChatRunServer = chatRunServer
+    const bridgeRecycler = getBridgeRecycler()
+    bridgeRecycler.setWorkProbe(profile => activeChatRunServer.hermesWorkInProgress(profile))
+    additionalShutdownSteps.push({ name: 'Agent bridge recycler', close: () => bridgeRecycler.stop() })
+    // 跨重启存活的 Bridge 可能还在跑上一个版本的代码：空闲后自动换新，有会话在跑就等它跑完。
+    void bridgeRecycler.checkCodeVersion(agentBridgeManager, agentBridgePythonDir())
+  }
 
   // Restore group chat agents after server is ready.
   activeGroupChatServer.restoreWhenReady()

@@ -1,10 +1,10 @@
 <script setup lang="ts">
-import { computed, ref } from 'vue'
+import { computed, onMounted, onUnmounted, ref } from 'vue'
 import { NButton, NSelect, NSwitch, useMessage } from 'naive-ui'
 import { useI18n } from 'vue-i18n'
 import { useSettingsStore } from '@/stores/hermes/settings'
 import { useProfilesStore } from '@/stores/hermes/profiles'
-import { restartProfileGateway } from '@/api/hermes/profiles'
+import { fetchProfileRuntimeStatus, restartProfileGateway } from '@/api/hermes/profiles'
 import SettingRow from './SettingRow.vue'
 
 const settingsStore = useSettingsStore()
@@ -18,14 +18,53 @@ const activeProfileName = computed(() => profilesStore.activeProfileName || prof
 async function handleRestartGateway() {
   restarting.value = true
   try {
-    await restartProfileGateway(activeProfileName.value)
-    message.success(t('profiles.runtime.gatewayRestarted', { name: activeProfileName.value }))
+    const gw = await restartProfileGateway(activeProfileName.value)
+    if (gw && gw.started_at != null) lastRestartAt.value = gw.started_at
+    nowTick.value = Date.now()
+    if (gw?.restart_pending) {
+      message.info(t('profiles.runtime.gatewayRestartDeferred', {
+        name: activeProfileName.value,
+        count: Math.max(1, Number(gw.active_work) || 1),
+      }))
+    } else if (gw?.hard_cut_reason === 'windows') {
+      message.warning(t('profiles.runtime.gatewayRestartHardWindows', { name: activeProfileName.value }))
+    } else if (gw?.hard_cut) {
+      message.warning(t('profiles.runtime.gatewayRestartHardCut', { name: activeProfileName.value }))
+    } else {
+      message.success(t('profiles.runtime.gatewayRestarted', { name: activeProfileName.value }))
+    }
   } catch (err: any) {
     message.error(err?.message || t('profiles.runtime.gatewayRestartFailed'))
   } finally {
     restarting.value = false
   }
 }
+
+const lastRestartAt = ref<number | undefined>()
+const nowTick = ref(Date.now())
+let restartTick: ReturnType<typeof setInterval> | undefined
+function pad2(n: number) { return String(n).padStart(2, '0') }
+const lastRestartText = computed(() => {
+  if (lastRestartAt.value == null) return '—'
+  const d = new Date(lastRestartAt.value)
+  return `${d.getFullYear()}-${pad2(d.getMonth() + 1)}-${pad2(d.getDate())} ${pad2(d.getHours())}:${pad2(d.getMinutes())}:${pad2(d.getSeconds())}`
+})
+const lastRestartAgo = computed(() => {
+  if (lastRestartAt.value == null) return ''
+  const s = Math.floor(Math.max(0, nowTick.value - lastRestartAt.value) / 1000)
+  if (s < 60) return t('settings.gatewayAutoStart.agoJustNow')
+  const m = Math.floor(s / 60); if (m < 60) return t('settings.gatewayAutoStart.agoMinutes', { n: m })
+  const h = Math.floor(m / 60); if (h < 24) return t('settings.gatewayAutoStart.agoHours', { n: h })
+  return t('settings.gatewayAutoStart.agoDays', { n: Math.floor(h / 24) })
+})
+async function loadGatewayRuntime() {
+  try {
+    const st = await fetchProfileRuntimeStatus(activeProfileName.value)
+    lastRestartAt.value = st.gateway.started_at
+  } catch { /* best-effort */ }
+}
+onMounted(() => { void loadGatewayRuntime(); restartTick = setInterval(() => { nowTick.value = Date.now() }, 60000) })
+onUnmounted(() => { if (restartTick) clearInterval(restartTick) })
 withDefaults(defineProps<{ standalone?: boolean }>(), {
   standalone: false,
 })
@@ -99,6 +138,10 @@ function saveExclude(value: string[]) {
       <NButton type="primary" size="small" :loading="restarting" :disabled="restarting" @click="handleRestartGateway">
         {{ t('profiles.runtime.restartGateway') }}
       </NButton>
+    </SettingRow>
+
+    <SettingRow :label="t('settings.gatewayAutoStart.lastRestarted')" :hint="t('settings.gatewayAutoStart.lastRestartedHint')">
+      <span class="gateway-last-restart">{{ lastRestartText }}<template v-if="lastRestartAgo"> · {{ lastRestartAgo }}</template></span>
     </SettingRow>
 
     <SettingRow :label="t('settings.gatewayAutoStart.enabled')" :hint="t('settings.gatewayAutoStart.enabledHint')">

@@ -5,9 +5,10 @@ import { tmpdir } from 'os'
 import { getWebUiHome } from '../../studio/public/config'
 import * as hermesCli from '../services/runtime/cli'
 import { SessionDeleter } from '../services/history/session-deleter'
-import { AgentBridgeClient } from '../services/bridge'
+import { AgentBridgeClient, getBridgeRecycler } from '../services/bridge'
 import {
   getGatewayRuntimeStatusForProfile,
+  getGatewayStartedAtForProfile,
   prepareGatewayForProfileDelete,
   restartGatewayForProfile as restartGatewayRuntimeForProfile,
 } from '../services/gateway/autostart'
@@ -506,17 +507,22 @@ export async function runtimeStatus(ctx: any) {
     ctx.body = { error: `Profile name '${name}' is reserved` }
     return
   }
+  let status: any
   try {
     const profiles = await listProfilesForStatus()
     const profile = profiles.find(item => item.name === name)
-    const status = await buildRuntimeStatus(profile || name)
-    setRuntimeStatusCache(status)
-    ctx.body = status
+    status = await buildRuntimeStatus(profile || name)
   } catch {
-    const status = await buildRuntimeStatus(name)
-    setRuntimeStatusCache(status)
-    ctx.body = status
+    status = await buildRuntimeStatus(name)
   }
+  if (status?.gateway?.running && status.gateway.started_at == null) {
+    try {
+      const startedAt = await getGatewayStartedAtForProfile(name)
+      if (startedAt != null) status.gateway.started_at = startedAt
+    } catch { /* best-effort */ }
+  }
+  setRuntimeStatusCache(status)
+  ctx.body = status
 }
 
 export async function runtimeStatuses(ctx: any) {
@@ -566,16 +572,24 @@ export async function restartGatewayForProfile(ctx: any) {
     ctx.body = { error: `Profile name '${name}' is reserved` }
     return
   }
+  // 默认不打断正在进行的会话；请求体带 force: true 时才立即重启网关并销毁该画像的 Bridge 会话。
+  const force = (ctx.request.body as { force?: unknown } | undefined)?.force === true
   try {
-    const gateway = await restartGatewayRuntimeForProfile(name)
+    const gateway = await restartGatewayRuntimeForProfile(name, { force })
+    let bridge: { deferred: boolean; runs: number; background: number } = { deferred: false, runs: 0, background: 0 }
     try {
-      const result = await bridgeCleanupClient().destroyProfile(name)
-      logger.info('[profiles] destroyed bridge sessions after gateway restart profile=%s destroyed=%s', name, result.destroyed)
+      if (force) {
+        const result = await bridgeCleanupClient().destroyProfile(name)
+        logger.info('[profiles] 强制重启网关后已销毁画像 %s 的 Bridge 会话 %s 个', name, result.destroyed)
+      } else {
+        // 画像里还有 Studio 会话或后台任务在跑时不销毁，等空闲后再回收运行时。
+        bridge = await getBridgeRecycler().requestProfileRecycle(name)
+      }
       const cached = runtimeStatusCache.get(name)?.status
       if (cached) {
         setRuntimeStatusCache({
           ...cached,
-          bridge: {
+          bridge: bridge.deferred ? cached.bridge : {
             ...cached.bridge,
             running: false,
           },
@@ -583,9 +597,19 @@ export async function restartGatewayForProfile(ctx: any) {
         })
       }
     } catch (err) {
-      logger.warn(err, '[profiles] failed to destroy bridge sessions after gateway restart profile=%s', name)
+      logger.warn(
+        '[profiles] 重启网关后回收画像 %s 的 Bridge 运行时失败（强制 %s），原因: %s',
+        name, force, err instanceof Error ? err.stack || err.message : String(err),
+      )
     }
-    ctx.body = { success: true, gateway }
+    ctx.body = {
+      success: true,
+      gateway,
+      gateway_restart_pending: gateway.restart_pending === true,
+      bridge_recycle_deferred: bridge.deferred,
+      active_runs: bridge.runs,
+      active_background: bridge.background,
+    }
   } catch (err: any) {
     ctx.status = 500
     ctx.body = { error: err.message }

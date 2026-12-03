@@ -28,6 +28,9 @@ import { homedir } from 'os'
  * - HERMES_WEB_UI_DISABLE_GATEWAY_AUTOSTART: Disable Web UI gateway autostart checks and config-driven gateway start/stop reconciliation.
  * - HERMES_WEB_UI_MANAGED_GATEWAY: Web UI-managed Hermes gateway handling. Enabled by default; set 0/false/off to use CLI start.
  * - HERMES_WEB_UI_STOP_GATEWAYS_ON_SHUTDOWN: Whether Web UI shutdown also stops managed gateways.
+ *   Default: leave them running (0). Set 1/true/on to stop. Pair with HERMES_AGENT_BRIDGE_STOP_ON_SHUTDOWN.
+ * - HERMES_AGENT_BRIDGE_STOP_ON_SHUTDOWN: Whether Web UI shutdown also stops Agent Bridge.
+ *   Default: leave it running (0) so Hermes turns survive Studio restart. Set 1/true/on to stop.
  * - HERMES_WEB_UI_DISABLE_MCP_AUTOINJECT: Disable Ekko Studio MCP config injection.
  * - HERMES_WEB_UI_ALLOW_TRANSIENT_MCP_AUTOINJECT: Allow MCP injection when HERMES_WEB_UI_HOME is under a temp dir.
  * - HERMES_LAN_DISCOVERY_ENABLED: Set false/0/off to disable UDP LAN discovery responder.

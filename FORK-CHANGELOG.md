@@ -13,6 +13,13 @@
 
 ## 功能清单
 
+### 运行时续跑
+
+#### R1. Studio / 网关重启不断 Hermes 会话
+- **需求**：`pm2 restart` / Studio 关闭默认保留 Agent Bridge 与托管网关；新进程按登记簿精确续读；网关默认 SIGUSR1 空闲后重启（Windows/force 硬切并提示）
+- **核心文件**：`bridge-run-registry.ts`、`sockets/chat-run.ts`（handOver/recover/reattach + MCP 重签）、`bootstrap/lifecycle.ts`、`gateway/autostart.ts`、`bridge/recycle.ts`、`run-mcp-credentials.ts`、设置页网关重启文案
+- **同批**：任务计划跨轮续做（`task-plan-runs.ts` / `task-plan-store.ts`）；运行中刷新跳过 freshness 误杀
+
 ### 移动端 / PWA
 
 #### M1. iOS 键盘修复 boot.js + safe-area 样式
