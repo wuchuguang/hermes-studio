@@ -170,7 +170,8 @@ async function handleRestartGateway(name: string) {
         status.profile === name ? { ...status, gateway } : status
       ))
     }
-    message.success(t('profiles.runtime.gatewayRestarted', { name }))
+    if (gateway?.restart_pending) message.info(t('profiles.runtime.gatewayRestartDeferred', { name }))
+    else message.success(t('profiles.runtime.gatewayRestarted', { name }))
   } catch (err: any) {
     message.error(err?.message || t('profiles.runtime.gatewayRestartFailed'))
   } finally {

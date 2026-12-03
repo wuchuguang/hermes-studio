@@ -27,8 +27,10 @@ const isConfigBackedProvider = computed(() => isCustomProviderKey.value || (!pro
 const isCopilot = computed(() => props.provider.provider === 'copilot')
 const displayName = computed(() => props.provider.label)
 const userRole = getStoredUserRole()
+const managedByGateway = computed(() =>
+  props.provider.provider_source === 'providers' || props.provider.provider === 'custom:magpie')
 const canEditProvider = computed(() => (
-  props.provider.provider_editable === true && (userRole === 'super_admin' || userRole === 'admin')
+  !managedByGateway.value && props.provider.provider_editable === true && (userRole === 'super_admin' || userRole === 'admin')
 ))
 const canRefreshModels = computed(() => (
   props.provider.model_refreshable === true && (userRole === 'super_admin' || userRole === 'admin')
@@ -355,7 +357,8 @@ async function handleRestoreModels() {
         {{ t('models.restoreModels') }}
       </NButton>
       <NButton v-if="canEditProvider" size="tiny" quaternary @click="showEditorModal = true">{{ t('common.edit') }}</NButton>
-      <NButton size="tiny" quaternary type="error" :loading="deleting" @click="handleDelete">{{ destructiveActionLabel }}</NButton>
+      <NButton v-else-if="managedByGateway" size="tiny" quaternary disabled :title="t('models.managedByGateway')">{{ t('common.edit') }}</NButton>
+      <NButton size="tiny" quaternary type="error" :loading="deleting" :disabled="managedByGateway" :title="managedByGateway ? t('models.managedByGateway') : undefined" @click="handleDelete">{{ destructiveActionLabel }}</NButton>
     </div>
 
     <ProviderEditorModal

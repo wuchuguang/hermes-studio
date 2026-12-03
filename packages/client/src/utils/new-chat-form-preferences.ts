@@ -18,12 +18,17 @@ export interface NewChatFormPreferences {
   agentPreset?: string
   baseUrl: string
   apiKey: string
+  projectSlug?: string | null
+  extraDirs?: string[]
   nativeModels?: Record<string, { model: string; reasoningEffort: string }>
 }
 
 const memory = new Map<string, NewChatFormPreferences>()
 const storageKey = (account: number | null) => `hermes_new_chat_form_v1:${account ?? 'authenticated'}`
 const stringValue = (value: unknown) => typeof value === 'string' ? value : ''
+const stringArray = (value: unknown) => Array.isArray(value)
+  ? [...new Set(value.filter((item: unknown): item is string => typeof item === 'string' && item.length > 0))]
+  : []
 
 export function loadNewChatFormPreferences(account: number | null): NewChatFormPreferences | null {
   const key = storageKey(account)
@@ -53,6 +58,8 @@ export function loadNewChatFormPreferences(account: number | null): NewChatFormP
       categoryId: Number.isSafeInteger(saved.categoryId) && saved.categoryId > 0 ? saved.categoryId : null,
       agentPreset: stringValue(saved.agentPreset) || undefined,
       baseUrl: stringValue(saved.baseUrl), apiKey: '',
+      projectSlug: stringValue(saved.projectSlug) || null,
+      extraDirs: stringArray(saved.extraDirs),
       ...(saved.nativeModels ? { nativeModels } : {}),
     }
     try {

@@ -52,6 +52,9 @@ async function handleImportSaved(profile: string) {
 const showLargeCatalogNotice = ref(false)
 const visibilityProviderId = ref('')
 const largeCatalogProviders = computed(() => modelsStore.providers.filter(provider => provider.models.length > 100))
+// Same rule as ProviderCard: when the profile's providers come from magpie, Studio cannot add/remove them.
+const providersManagedByGateway = computed(() => modelsStore.providers.some(provider =>
+  provider.provider_source === 'providers' || provider.provider === 'custom:magpie'))
 const visibilityProvider = computed(() => {
   const providerId = visibilityProviderId.value
   return modelsStore.providers.find(provider => provider.provider === providerId)
@@ -238,11 +241,11 @@ async function handleRefreshModelCache() {
         </NButton>
         <NButton
           v-if="activeTab === 'general'"
-          :disabled="profileLoading || !selectedProfile"
+          :disabled="profileLoading || !selectedProfile || providersManagedByGateway"
+          :title="providersManagedByGateway ? t('models.managedByGateway') : t('models.addProvider')"
           type="primary"
           size="small"
           :aria-label="t('models.addProvider')"
-          :title="t('models.addProvider')"
           @click="openCreateModal"
         >
           <template #icon>
