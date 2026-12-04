@@ -6,6 +6,7 @@ import { useKanbanStore } from '@/stores/hermes/kanban'
 import { withDefaultAssignee } from '@/utils/hermes/kanban-assignees'
 import { fetchSkills } from '@/api/hermes/skills'
 import type { SkillInfo } from '@/api/hermes/skills'
+import DirectoryAutocompleteInput from '@/components/common/DirectoryAutocompleteInput.vue'
 
 const emit = defineEmits<{
   close: []
@@ -153,7 +154,7 @@ async function handleSubmit() {
         <NSelect v-model:value="workspaceKind" :options="workspaceOptions" />
       </NFormItem>
       <NFormItem v-if="workspaceKind !== 'scratch'" :label="t('kanban.form.workspacePath')">
-        <NInput v-model:value="workspacePath" :placeholder="t('kanban.form.workspacePathPlaceholder')" />
+        <DirectoryAutocompleteInput v-model="workspacePath" :placeholder="t('kanban.form.workspacePathPlaceholder')" />
       </NFormItem>
       <NFormItem v-if="workspaceKind === 'worktree'" :label="t('kanban.form.branch')">
         <NInput v-model:value="branch" :placeholder="t('kanban.form.branchPlaceholder')" />

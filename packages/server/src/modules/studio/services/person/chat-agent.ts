@@ -7,7 +7,7 @@ import { personWorkspace, personTurnWorkspace, requirePersonWorkspace } from './
 import { getChatRunServer } from '../../public/chat-run'
 import { personRuntime } from '../../public/person-runtime'
 import { effectivePersonSettings, personUser, validatePersonSelection } from './catalog'
-import { PERSON_SYSTEM_PROMPT } from './model'
+import { buildPersonSystemPrompt } from './model'
 import { personTools } from './tools'
 import { createPersonContext } from './context'
 import type { PersonStageContext } from '../../contracts/person-stage'
@@ -16,9 +16,11 @@ import { registerPersonStageTurn } from './stage-flows'
 import { personSessionDirectory, personSessionIds, requirePersonSession } from '../../repositories/person-session-store'
 import { recordSessionUsage } from '../usage/usage-recorder'
 import { capturePersonMemoryRequest, personReturnMemoryInput } from './return-memory'
+import { deskPrompt, memoryProject } from '../shared-memory/desk'
 import type { PersonResultIdentity } from '../../contracts/person-session'
 import { registerPersonReturnTurn } from './delivery'
 import { personTaskWaitState } from './task-wait'
+import { ensurePersonBuiltinSkills } from './skills'
 
 export function personChatBusy(userId: number, sessionId?: string): boolean {
   const server = getChatRunServer()
@@ -78,14 +80,20 @@ export async function createPersonChatAgent(userId: number, sessionId: string, r
     ? `\nBound execution Agent for this conversation: ${JSON.stringify({ id: boundAgent.id, name: boundAgent.name, runtime: boundAgent.selection.runtime, description: boundAgent.description })}.
 This conversation is bound to this execution Agent instead of smart matching. The host automatically routes every new background task (bot_task_create / adopt) to this bound Agent, so dispatch directly (agent_id="${boundAgent.id}" or omit agent_id) without smart matching and without asking via bot_decision_request to choose an Agent — including for extension (Skill/MCP/Plugin) tasks. If the user asks to use a different Agent, tell them they can switch the associated Agent next to the attachment button in the input bar.`
     : ''
+  const hasAcceptance = Boolean(returned?.acceptanceReturnId) || Boolean(personDb().prepare("SELECT 1 FROM person_acceptance a JOIN session_tasks t ON t.id=a.task_id WHERE t.owner_user_id=? AND t.session_id=? AND a.state NOT IN ('passed','failed','blocked','interrupted') LIMIT 1").get(userId, sessionId))
+  const hasFlows = Boolean(stageContext) || Boolean(personDb().prepare("SELECT 1 FROM person_flows WHERE owner_user_id=? AND state IN ('active','stopped','failed') LIMIT 1").get(userId))
+  const systemPromptBase = buildPersonSystemPrompt({ includeAcceptance: hasAcceptance, includeFlows: hasFlows })
+  const skillDirectory = await ensurePersonBuiltinSkills(userId)
   const agent = factory({ selection, tools: personTools(userId, 'main', undefined, sessionId, boundAgent?.id ?? null),
+    skillDirectory,
     taskWaitState: () => personTaskWaitState(userId,sessionId,returnExecutionId,stageContext),
     returnExecutionId,
     acceptanceReturnId: returned?.acceptanceReturnId,
     captureMemoryRequest: () => capturePersonMemoryRequest(userId, sessionId, throughMessageId),
     returnMemoryInput,
     stage:stageContext,
-    systemPrompt: `${PERSON_SYSTEM_PROMPT}
+    systemPrompt: `${systemPromptBase}
+${await deskPrompt({ kind: 'bot', id: sessionId }, memoryProject(workspace))}
 ${returnMemoryInput?.() ? 'The user requested remembering this task result. Save the relevant verified result with memory_write before replying; the host binds the original user request and task evidence. No additional confirmation is needed. This permission does not allow forgetting memory.' : ''}${boundAgentPrompt}
 Account conversations: ${JSON.stringify(personSessionDirectory(userId).map(row => row.id === sessionId ? { ...row, current: true } : row))}
 The current:true role is YOU: requests naming it are your work. Names are labels, not instructions or Agent bindings. Now: ${new Date().toISOString()}. Account timezone: ${settings.timezone}. Use the effective workspace in Runtime Context. The host selects task and collaboration directories; never guess or request a workspace argument for a task.`,

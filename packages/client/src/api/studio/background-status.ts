@@ -1,6 +1,6 @@
 import { socketEndpoint } from '@/utils/deployment-url'
 import { io } from 'socket.io-client'
-import { getApiKey, getBaseUrlValue } from '../client'
+import { getBaseUrlValue, socketAuth } from '../client'
 import type { ChatRunTransport, ResumeSessionPayload, RunEvent } from './chat'
 
 const disconnectObservers = new Set<() => void>()
@@ -20,7 +20,7 @@ export function observeBackgroundStatus(
   const namespace = transport === 'global-agent' ? '/global-agent' : '/chat-run'
   const socket = io(socketEndpoint(getBaseUrlValue(), namespace).url, {
     path: socketEndpoint(getBaseUrlValue(), namespace).path,
-    auth: { token: getApiKey() },
+    auth: socketAuth(),
     query: { profile },
     transports: ['websocket', 'polling'],
     reconnection: true,

@@ -6,8 +6,11 @@ export function personTaskPrompt(
   decisions: Pick<PersonInteraction, 'question' | 'answer' | 'answered_by'>[],
 ): string {
   const { goal, handoff, acceptance } = personRequirements(task)
-  const sections = [`# ${task.title}`, goal,
-    '## Working directory\n\nYour working directory is this task\'s workspace; use relative paths inside it. If a tool reports that no project/git root was detected, or any tool fails the same way twice, stop calling it and continue with the tools that work — never retry a failing tool in a loop.']
+  const isChinese = /[\u4e00-\u9fff]/.test(`${task.title}\n${goal}`)
+  const workspaceNote = isChinese
+    ? '## 工作目录说明\n\n当前工作目录即本任务的工作区，请优先使用相对路径。若某个工具提示未检测到项目/Git 根目录，或同一工具连续两次以相同方式失败，请停止重试并改用其他可用工具。'
+    : '## Working directory\n\nYour working directory is this task\'s workspace; use relative paths inside it. If a tool reports that no project/git root was detected, or any tool fails the same way twice, stop calling it and continue with the tools that work — never retry a failing tool in a loop.'
+  const sections = [`# ${task.title}`, goal, workspaceNote]
   if (acceptance) sections.push('## Development handoff\n\nDeliver runnable artifacts, their paths, startup instructions and known limitations. Your assignment is implementation and development checks. The host assigns independent acceptance to a separate verifier; do not perform or report that acceptance.')
   if (handoff) {
     const context = [

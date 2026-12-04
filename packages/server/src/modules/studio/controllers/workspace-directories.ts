@@ -1,5 +1,6 @@
 import type { Context } from 'koa'
 import { getUserWorkspaceDirectories, saveUserWorkspaceDirectory } from '../services/workspace/directories'
+import { autocompleteWorkspaceDirs } from '../services/workspace/dir-autocomplete'
 
 function account(ctx: Context): number | null {
   const id = ctx.state.user?.id
@@ -29,3 +30,12 @@ function save(ctx: Context, favoriteRequired: boolean) {
 
 export async function record(ctx: Context) { save(ctx, false) }
 export async function setFavorite(ctx: Context) { save(ctx, true) }
+
+export async function autocomplete(ctx: Context) {
+  const q = typeof ctx.query.q === 'string' ? ctx.query.q : ''
+  const limitRaw = typeof ctx.query.limit === 'string' ? Number(ctx.query.limit) : undefined
+  const result = await autocompleteWorkspaceDirs(q, {
+    limit: Number.isFinite(limitRaw) ? limitRaw : undefined,
+  })
+  ctx.body = { ok: true, ...result }
+}

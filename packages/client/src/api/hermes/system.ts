@@ -38,6 +38,7 @@ export interface AvailableModelGroup {
   api_mode?: ProviderApiMode
   api_mode_by_model?: Record<string, ProviderApiMode | null>
   builtin?: boolean
+  enabled?: boolean
   /** Env var used by Hermes to override this provider's base URL. If present, the preset URL is editable. */
   base_url_env?: string
   /** Config source for custom providers. Dict-backed providers can be deleted from providers:<key>. */
@@ -68,6 +69,7 @@ export interface AvailableModelsResponse {
   /** Web UI-only display aliases keyed by provider -> canonical model ID. */
   model_aliases?: Record<string, Record<string, string>>
   model_visibility?: ModelVisibility
+  disabled_providers?: string[]
   custom_models?: CustomModels
 }
 
@@ -147,10 +149,15 @@ export async function fetchAvailableModels(): Promise<AvailableModelsResponse> {
   return request<AvailableModelsResponse>('/api/hermes/available-models?credential_format=metadata')
 }
 
-export async function fetchAvailableModelsForProfile(profile: string, signal?: AbortSignal): Promise<AvailableModelsResponse> {
+export async function fetchAvailableModelsForProfile(
+  profile: string,
+  signal?: AbortSignal,
+  options?: { includeDisabled?: boolean },
+): Promise<AvailableModelsResponse> {
   const params = new URLSearchParams()
   params.set('profile', profile || 'default')
   params.set('credential_format', 'metadata')
+  if (options?.includeDisabled) params.set('includeDisabled', '1')
   return request<AvailableModelsResponse>(`/api/hermes/available-models?${params.toString()}`, { signal })
 }
 
@@ -328,6 +335,16 @@ export async function updateModelVisibility(data: {
   models: string[]
 }): Promise<{ success: boolean; model_visibility: ModelVisibility }> {
   return request<{ success: boolean; model_visibility: ModelVisibility }>('/api/hermes/model-visibility', {
+    method: 'PUT',
+    body: JSON.stringify(data),
+  })
+}
+
+export async function updateProviderEnabled(data: {
+  provider: string
+  enabled: boolean
+}): Promise<{ success: boolean; disabled_providers: string[] }> {
+  return request<{ success: boolean; disabled_providers: string[] }>('/api/hermes/provider-enabled', {
     method: 'PUT',
     body: JSON.stringify(data),
   })

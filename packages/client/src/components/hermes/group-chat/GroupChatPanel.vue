@@ -13,6 +13,7 @@ import { usePageSidebarState } from "@/composables/usePageSidebar"
 import PageHeader from '@/components/layout/PageHeader.vue'
 import HeaderSidebarToggle from '@/components/layout/HeaderSidebarToggle.vue'
 import { GROUP_AGENT_OPTIONS } from "@/utils/agent-options"
+import { filterVisibleAgentOptions, isChatAgentHidden, loadHiddenChatAgents, singleSelectableAgent } from "@/utils/hidden-chat-agents"
 import DshSessionPresetSelect from "@/components/coding-agents/dsh/DshSessionPresetSelect.vue"
 import { ref, computed, defineAsyncComponent, nextTick, onMounted, onUnmounted, provide, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
@@ -158,6 +159,43 @@ const agentHandoffEnabledDraft = ref(true)
 const agentHandoffMaxDepthDraft = ref<number | null>(4)
 const agentHandoffUnlimitedDraft = ref(false)
 const agentHandoffRecommendation = computed(() => Math.max(4, store.agents.length + 1))
+const roomJevRoutingModeDraft = ref<'inherit' | 'off' | 'suggest' | 'auto'>('inherit')
+const roomRoutingEngineDraft = ref<'auto' | 'jev' | 'llm'>('auto')
+const roomRoutingProfileDraft = ref('')
+const roomRoutingProviderDraft = ref('')
+const roomRoutingModelDraft = ref('')
+const roomRoutingApiModeDraft = ref('')
+const roomRoutingIncludeSummaryDraft = ref<'inherit' | 'on' | 'off'>('inherit')
+const roomRoutingContextMessagesDraft = ref<number | null>(null)
+const roomJevSummaryReviewModeDraft = ref<'inherit' | 'off'>('inherit')
+const roomJevSummaryRevisionModeDraft = ref<'inherit' | 'on' | 'off'>('inherit')
+const roomTokenBudgetLimitDraft = ref<number>(0)
+const isSavingRoomAiPolicy = ref(false)
+const routingModelGroups = computed(() => {
+    const profileName = roomRoutingProfileDraft.value || summaryConfig.value.summaryProfile || profilesStore.activeProfileName || 'default'
+    return appStore.profileModelGroups.find(entry => entry.profile === profileName)?.groups || []
+})
+const routingProviderOptions = computed(() => [
+    { label: t('groupChat.routingModelReuseSummary'), value: '' },
+    ...routingModelGroups.value.map(group => ({
+        label: group.label || group.provider,
+        value: group.provider,
+    })),
+])
+const routingModelOptions = computed(() => {
+    const group = routingModelGroups.value.find(item => item.provider === roomRoutingProviderDraft.value)
+    return (group?.models || []).map(model => ({
+        label: appStore.displayModelName(model, roomRoutingProviderDraft.value),
+        value: model,
+    }))
+})
+watch(() => store.budgetExceededNotice, (notice) => {
+    if (!notice || notice.roomId !== store.currentRoomId) return
+    message.warning(t('groupChat.tokenBudgetExceededNotice', {
+        used: notice.tokenBudgetUsed.toLocaleString(),
+        limit: notice.tokenBudgetLimit.toLocaleString(),
+    }))
+})
 const isContinuingHandoff = ref(false)
 const roomSummaryState = ref<RoomSummaryState | null>(null)
 const roomSummaryAnchor = ref<RoomSummaryAnchor | null>(null)
@@ -259,13 +297,26 @@ type GroupAgentType = `plugin:${string}/${string}` | 'hermes' | 'ekko' | 'codex'
 
 const groupAgentTypeDefinitions = GROUP_AGENT_OPTIONS
 
-const groupAgentTypeOptions = computed(() => groupAgentTypeDefinitions.filter(option =>
-    isAgentAvailable(agentAvailabilitySnapshot.value, option.value) && agentSupportsSurface(option.value, 'group-chat')
-))
+const groupAgentTypeOptions = computed(() => filterVisibleAgentOptions(groupAgentTypeDefinitions.filter(option =>
+    isAgentAvailable(agentAvailabilitySnapshot.value, option.value)
+    && agentSupportsSurface(option.value, 'group-chat')
+)))
 
 const firstAvailableGroupAgentType = computed<GroupAgentType | null>(() =>
-    groupAgentTypeOptions.value[0]?.value || null
+    singleSelectableAgent(groupAgentTypeOptions.value) || groupAgentTypeOptions.value[0]?.value || null
 )
+
+watch([groupAgentTypeOptions, showAddAgentDrawer], ([options, visible]) => {
+    if (!visible) return
+    const onlyAgent = singleSelectableAgent(options)
+    if (onlyAgent && selectedAgentType.value !== onlyAgent) {
+        handleAgentTypeChange(onlyAgent)
+        return
+    }
+    if (!editingAgent.value && !options.some(option => option.value === selectedAgentType.value) && firstAvailableGroupAgentType.value) {
+        handleAgentTypeChange(firstAvailableGroupAgentType.value)
+    }
+})
 const supportsGlobalAgentMode = computed(() => Boolean(agentMetadata(selectedAgentType.value)?.modes.includes('global')) || ['claude', 'codex', 'pi', 'grok', 'opencode', 'dsh', 'cursor', 'antigravity', 'qwen', 'kimi', 'codebuddy', 'qoder', 'copilot', 'zcode'].includes(selectedAgentType.value))
 const usesGlobalAgentMode = computed(() => supportsGlobalAgentMode.value && selectedAgentMode.value === 'global')
 const nativeAgentSelections = ref<Record<string, { model: string; reasoningEffort: string }>>({})
@@ -354,9 +405,12 @@ const agentApiModeOptions = computed(() => [
     { label: t('codingAgents.protocolAnthropicMessages'), value: 'anthropic_messages' },
 ])
 const filteredAgentPresets = computed(() => {
+    const visiblePresets = agentPresetDialogMode.value === 'select'
+        ? agentPresets.value.filter(preset => !isChatAgentHidden(preset.agent))
+        : agentPresets.value
     const query = agentPresetSearch.value.trim().toLocaleLowerCase()
-    if (!query) return agentPresets.value
-    return agentPresets.value.filter((preset) => {
+    if (!query) return visiblePresets
+    return visiblePresets.filter((preset) => {
         const searchable = [
             preset.name,
             preset.description,
@@ -1511,6 +1565,7 @@ async function loadAgentFormOptions() {
             profilesStore.fetchProfiles(),
             appStore.loadModels(),
             refreshAgentAvailability(),
+            loadHiddenChatAgents().catch(() => {}),
         ])
         if (sequence !== agentDrawerLoadSequence || !showAddAgentDrawer.value || roomId !== store.currentRoomId) return
         if (!editingAgent.value) initializeNewAgentSelection()
@@ -1860,6 +1915,21 @@ async function handleOpenRoomSettings() {
         agentHandoffEnabledDraft.value = Number(room.agentHandoffEnabled ?? 1) === 1
         agentHandoffMaxDepthDraft.value = room.agentHandoffMaxDepth ?? 4
         agentHandoffUnlimitedDraft.value = Number(room.agentHandoffUnlimited ?? 0) === 1
+        roomJevRoutingModeDraft.value = room.jevRoutingMode || 'inherit'
+        roomRoutingEngineDraft.value = room.routingEngine || 'auto'
+        roomRoutingProfileDraft.value = room.routingProfile || ''
+        roomRoutingProviderDraft.value = room.routingProvider || ''
+        roomRoutingModelDraft.value = room.routingModel || ''
+        roomRoutingApiModeDraft.value = room.routingApiMode || ''
+        roomRoutingIncludeSummaryDraft.value = room.routingIncludeSummary === 1
+            ? 'on'
+            : room.routingIncludeSummary === 0
+                ? 'off'
+                : 'inherit'
+        roomRoutingContextMessagesDraft.value = room.routingContextMessages == null ? null : Number(room.routingContextMessages)
+        roomJevSummaryReviewModeDraft.value = room.jevSummaryReviewMode || 'inherit'
+        roomJevSummaryRevisionModeDraft.value = room.jevSummaryRevisionMode || 'inherit'
+        roomTokenBudgetLimitDraft.value = Math.max(0, Number(room.tokenBudgetLimit || 0))
     }
     showRoomSettingsModal.value = true
     try {
@@ -2017,6 +2087,49 @@ async function handleSaveHandoffConfig() {
         message.success(t('common.saved'))
     } catch (err: any) {
         message.error(err?.message || t('common.saveFailed'))
+    }
+}
+
+function handleRoutingProviderChange(provider: string) {
+    roomRoutingProviderDraft.value = provider
+    if (!provider) {
+        roomRoutingModelDraft.value = ''
+        roomRoutingApiModeDraft.value = ''
+        return
+    }
+    const group = routingModelGroups.value.find(item => item.provider === provider)
+    roomRoutingModelDraft.value = group?.models[0] || ''
+    roomRoutingApiModeDraft.value = ''
+}
+
+async function handleSaveRoomAiPolicy(resetTokenBudget = false) {
+    const roomId = store.currentRoomId
+    if (!roomId || !currentRoomCanManage.value || isSavingRoomAiPolicy.value) return
+    isSavingRoomAiPolicy.value = true
+    try {
+        const res = await updateRoomConfig(roomId, {
+            jevRoutingMode: roomJevRoutingModeDraft.value,
+            routingEngine: roomRoutingEngineDraft.value,
+            routingProfile: roomRoutingProviderDraft.value ? (roomRoutingProfileDraft.value || summaryConfig.value.summaryProfile || 'default') : '',
+            routingProvider: roomRoutingProviderDraft.value,
+            routingModel: roomRoutingProviderDraft.value ? roomRoutingModelDraft.value : '',
+            routingApiMode: roomRoutingProviderDraft.value ? roomRoutingApiModeDraft.value : '',
+            routingIncludeSummary: roomRoutingIncludeSummaryDraft.value === 'inherit'
+                ? null
+                : roomRoutingIncludeSummaryDraft.value === 'on',
+            routingContextMessages: roomRoutingContextMessagesDraft.value,
+            jevSummaryReviewMode: roomJevSummaryReviewModeDraft.value,
+            jevSummaryRevisionMode: roomJevSummaryRevisionModeDraft.value,
+            tokenBudgetLimit: Math.max(0, Math.floor(Number(roomTokenBudgetLimitDraft.value || 0))),
+            ...(resetTokenBudget ? { resetTokenBudget: true } : {}),
+        })
+        const idx = store.rooms.findIndex(r => r.id === roomId)
+        if (idx >= 0 && res.room) store.rooms[idx] = res.room
+        message.success(t(resetTokenBudget ? 'groupChat.tokenBudgetResetSuccess' : 'common.saved'))
+    } catch (err: any) {
+        message.error(err?.message || t('common.saveFailed'))
+    } finally {
+        isSavingRoomAiPolicy.value = false
     }
 }
 
@@ -3449,6 +3562,124 @@ function handleClarifyKeydown(event: KeyboardEvent) {
                                 <NSwitch v-model:value="agentHandoffUnlimitedDraft" :disabled="!agentHandoffEnabledDraft" />
                             </div>
                             <NButton type="primary" @click="handleSaveHandoffConfig">{{ t('common.save') }}</NButton>
+                        </section>
+                        <section class="settings-section">
+                            <h4>{{ t('groupChat.roomAiPolicyTitle') }}</h4>
+                            <p class="form-hint">{{ t('groupChat.roomAiPolicyHint') }}</p>
+                            <div class="form-group">
+                                <label class="form-label">{{ t('groupChat.roomRoutingMode') }}</label>
+                                <NSelect
+                                    v-model:value="roomJevRoutingModeDraft"
+                                    :options="[
+                                        { label: t('groupChat.policyInheritGlobal'), value: 'inherit' },
+                                        { label: t('groupChat.policyOff'), value: 'off' },
+                                        { label: t('jev.groupRoutingSuggest'), value: 'suggest' },
+                                        { label: t('jev.groupRoutingAuto'), value: 'auto' },
+                                    ]"
+                                />
+                            </div>
+                            <div class="form-group">
+                                <label class="form-label">{{ t('groupChat.roomRoutingEngine') }}</label>
+                                <NSelect
+                                    v-model:value="roomRoutingEngineDraft"
+                                    :options="[
+                                        { label: t('groupChat.routingEngineAuto'), value: 'auto' },
+                                        { label: t('groupChat.routingEngineJev'), value: 'jev' },
+                                        { label: t('groupChat.routingEngineLlm'), value: 'llm' },
+                                    ]"
+                                />
+                            </div>
+                            <template v-if="roomRoutingEngineDraft !== 'jev'">
+                                <div class="form-group">
+                                    <label class="form-label">{{ t('groupChat.routingProvider') }}</label>
+                                    <NSelect
+                                        :value="roomRoutingProviderDraft"
+                                        :options="routingProviderOptions"
+                                        @update:value="handleRoutingProviderChange"
+                                    />
+                                </div>
+                                <div v-if="roomRoutingProviderDraft" class="form-group">
+                                    <label class="form-label">{{ t('groupChat.routingModel') }}</label>
+                                    <NSelect
+                                        v-model:value="roomRoutingModelDraft"
+                                        :options="routingModelOptions"
+                                        filterable
+                                    />
+                                </div>
+                            </template>
+                            <div class="form-group">
+                                <label class="form-label">{{ t('jev.groupMessageRoutingIncludeSummary') }}</label>
+                                <NSelect
+                                    v-model:value="roomRoutingIncludeSummaryDraft"
+                                    :options="[
+                                        { label: t('groupChat.policyInheritGlobal'), value: 'inherit' },
+                                        { label: t('groupChat.policyOn'), value: 'on' },
+                                        { label: t('groupChat.policyOff'), value: 'off' },
+                                    ]"
+                                />
+                            </div>
+                            <div class="form-group">
+                                <label class="form-label">{{ t('jev.groupMessageRoutingContextMessages') }}</label>
+                                <NInputNumber
+                                    v-model:value="roomRoutingContextMessagesDraft"
+                                    :min="0"
+                                    :max="30"
+                                    :precision="0"
+                                    clearable
+                                    :placeholder="t('groupChat.policyInheritGlobal')"
+                                    style="width: 100%"
+                                />
+                            </div>
+                            <div class="form-group">
+                                <label class="form-label">{{ t('groupChat.roomSummaryReviewMode') }}</label>
+                                <NSelect
+                                    v-model:value="roomJevSummaryReviewModeDraft"
+                                    :options="[
+                                        { label: t('groupChat.policyInheritGlobal'), value: 'inherit' },
+                                        { label: t('groupChat.policyOff'), value: 'off' },
+                                    ]"
+                                />
+                            </div>
+                            <div class="form-group">
+                                <label class="form-label">{{ t('groupChat.roomSummaryRevisionMode') }}</label>
+                                <NSelect
+                                    v-model:value="roomJevSummaryRevisionModeDraft"
+                                    :options="[
+                                        { label: t('groupChat.policyInheritGlobal'), value: 'inherit' },
+                                        { label: t('groupChat.policyOn'), value: 'on' },
+                                        { label: t('groupChat.policyOff'), value: 'off' },
+                                    ]"
+                                />
+                            </div>
+                            <div class="form-group">
+                                <label class="form-label">{{ t('groupChat.tokenBudgetLimit') }}</label>
+                                <NInputNumber
+                                    v-model:value="roomTokenBudgetLimitDraft"
+                                    :min="0"
+                                    :max="1000000000"
+                                    :step="10000"
+                                    :precision="0"
+                                    style="width: 100%"
+                                />
+                                <p class="form-hint">
+                                    {{ t('groupChat.tokenBudgetUsageHint', {
+                                        used: Number(currentRoom?.tokenBudgetUsed || 0).toLocaleString(),
+                                        limit: roomTokenBudgetLimitDraft > 0 ? roomTokenBudgetLimitDraft.toLocaleString() : t('groupChat.tokenBudgetUnlimited'),
+                                    }) }}
+                                </p>
+                            </div>
+                            <NSpace>
+                                <NButton type="primary" :loading="isSavingRoomAiPolicy" @click="handleSaveRoomAiPolicy(false)">
+                                    {{ t('common.save') }}
+                                </NButton>
+                                <NButton
+                                    v-if="Number(currentRoom?.tokenBudgetUsed || 0) > 0"
+                                    :disabled="isSavingRoomAiPolicy"
+                                    @click="handleSaveRoomAiPolicy(true)"
+                                >
+                                    {{ t('groupChat.tokenBudgetReset') }}
+                                </NButton>
+                            </NSpace>
                         </section>
                     <section class="settings-section summary-state-section">
                         <div class="summary-state-heading">

@@ -29,6 +29,23 @@ await esbuild.build({
   logLevel: 'info',
 })
 
+await esbuild.build({
+  entryPoints: [resolve(rootDir, 'packages/server/src/bootstrap/studio-runner.ts')],
+  bundle: true,
+  platform: 'node',
+  target: 'node23',
+  format: 'cjs',
+  outfile: resolve(serverOutDir, 'studio-runner.js'),
+  external: ['node-pty', 'node:sqlite', 'sharp', 'socket.io'],
+  define: {
+    __APP_VERSION__: JSON.stringify(version),
+  },
+  sourcemap: true,
+  minify: true,
+  treeShaking: true,
+  logLevel: 'info',
+})
+
 const bridgeOutDir = resolve(serverOutDir, 'agent-bridge', 'python')
 const bridgeSrcDir = resolve(rootDir, 'packages/server/src/modules/hermes/services/bridge/python')
 mkdirSync(bridgeOutDir, { recursive: true })

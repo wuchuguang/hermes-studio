@@ -12,6 +12,8 @@ import { pluginAgent, scopedAgentModel, pluginAgentMcpServers } from '../agents/
 import { agentRunInteractions } from '../agents/interactions'
 import { runMcpCredentials } from '../auth/run-mcp-credentials'
 import { withTaskPlanTurnContext } from '../task-plan-runs'
+import { latestTaskPlan } from '../../repositories/task-plan-store'
+import { getSessionTasks } from '../../repositories/session-task-store'
 import { authorizePluginIdentity } from '../plugins/host'
 import { isSessionUploadAttachment, recordSessionUploadAttachments } from '../files/session-uploads'
 import { getOrCreateSession } from './compression'
@@ -174,7 +176,7 @@ export async function handlePluginAgentRun(
     const interactions = agentRunInteractions({ sessionId, runId, signal, deadlineAt, emit,
       scope: permissionMode === 'ask' ? { ownerUserId: userId, profile, sessionId, agentId: id, workspaceDir, mode } : undefined })
     const result = await agent.execute({ identity, mode, permissionMode, paths, model, signal, deadlineAt, mcpServers: mcpServers as any, interactions,
-      request: { input, history, instructions: [{ kind: 'system', text: getSystemPrompt() }, ...(data.task_plan_context_id ? [{ kind: 'task' as const, text: withTaskPlanTurnContext('', data.task_plan_context_id, surface === 'chat') as string }] : []), ...(data.group_system_prompt ? [{ kind: 'role' as const, text: data.group_system_prompt }] : []), ...(data.instructions ? [{ kind: 'task' as const, text: data.instructions }] : [])], options: {} },
+      request: { input, history, instructions: [{ kind: 'system', text: getSystemPrompt() }, ...(data.task_plan_context_id ? [{ kind: 'task' as const, text: withTaskPlanTurnContext('', data.task_plan_context_id, surface === 'chat', surface === 'chat' ? latestTaskPlan(sessionId) : undefined, surface === 'chat' ? getSessionTasks(sessionId) : undefined) as string }] : []), ...(data.group_system_prompt ? [{ kind: 'role' as const, text: data.group_system_prompt }] : []), ...(data.instructions ? [{ kind: 'task' as const, text: data.instructions }] : [])], options: {} },
       attachments: {
         resolve: async assetId => { const file = await attachment(assetId); return { assetId, name: file.name, mediaType: file.mediaType, localPath: file.path, size: file.size } },
         read: async assetId => readFile((await attachment(assetId)).path),

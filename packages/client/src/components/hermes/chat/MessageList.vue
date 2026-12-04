@@ -430,7 +430,16 @@ const canInsertQueuedMessages = computed(() => {
     return session.source === "builtin_agent" || session.source === "coding_agent" || session.source === "global_agent";
   }
   if (agent === "codex" || agent === "pi" || agent === "grok" || agent === "antigravity" || agent === "cursor" || (agent === "opencode" || agent === "dsh") || agent === "claude" || agent === "claude-code") return true;
-  return !session.source || session.source === "cli" || session.source === "global_agent";
+  return !session.source || session.source === "cli" || session.source === "global_agent" || session.source === "api_server";
+});
+const canAppendQueuedMessages = computed(() => {
+  const session = chatStore.activeSession;
+  if (!session || !chatStore.isStreaming) return false;
+  const agent = session.codingAgentId || session.agent;
+  if (agent === "ekko-agent" || agent === "codex" || agent === "pi" || agent === "grok" || agent === "antigravity" || agent === "cursor" || agent === "opencode" || agent === "dsh" || agent === "claude" || agent === "claude-code") {
+    return false;
+  }
+  return !session.source || session.source === "cli" || session.source === "global_agent" || session.source === "api_server";
 });
 const visibleApproval = computed(() => chatStore.activePendingApproval);
 const visibleClarify = computed(() => chatStore.activePendingClarify);
@@ -558,6 +567,12 @@ function insertQueuedMessage(messageId: string) {
   const sid = chatStore.activeSessionId;
   if (!sid || activeQueueInsertion.value) return;
   chatStore.insertQueuedMessage(sid, messageId);
+}
+
+function appendQueuedMessage(messageId: string) {
+  const sid = chatStore.activeSessionId;
+  if (!sid) return;
+  chatStore.appendQueuedMessage(sid, messageId);
 }
 
 function queueInsertionTitle(messageId: string): string {
@@ -1319,9 +1334,11 @@ defineExpose({
       <Transition name="queue-float">
         <MessageQueueFloatPanel
           :items="queuedFloatItems"
+          :can-append="canAppendQueuedMessages"
           :can-insert="canInsertQueuedMessages"
           :active-insert-id="activeQueueInsertion?.queueId"
           :insert-title="item => queueInsertionTitle(item.id)"
+          @append="appendQueuedMessage"
           @insert="insertQueuedMessage"
           @remove="removeQueuedMessage"
         />

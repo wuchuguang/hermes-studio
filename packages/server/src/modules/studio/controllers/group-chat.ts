@@ -1295,7 +1295,29 @@ export async function updateRoomConfig(ctx: any) {
     }
 
     const roomId = ctx.params.roomId
-    const { name, summaryProfile, summaryProvider, summaryModel, summaryApiMode, summaryEveryTurns, agentHandoffEnabled, agentHandoffMaxDepth, agentHandoffUnlimited } = ctx.request.body as {
+    const {
+        name,
+        summaryProfile,
+        summaryProvider,
+        summaryModel,
+        summaryApiMode,
+        summaryEveryTurns,
+        agentHandoffEnabled,
+        agentHandoffMaxDepth,
+        agentHandoffUnlimited,
+        jevSummaryReviewMode,
+        jevSummaryRevisionMode,
+        jevRoutingMode,
+        routingEngine,
+        routingProfile,
+        routingProvider,
+        routingModel,
+        routingApiMode,
+        routingIncludeSummary,
+        routingContextMessages,
+        tokenBudgetLimit,
+        resetTokenBudget,
+    } = ctx.request.body as {
         name?: string
         summaryProfile?: string
         summaryProvider?: string
@@ -1305,6 +1327,18 @@ export async function updateRoomConfig(ctx: any) {
         agentHandoffEnabled?: boolean
         agentHandoffMaxDepth?: number | null
         agentHandoffUnlimited?: boolean
+        jevSummaryReviewMode?: 'inherit' | 'off'
+        jevSummaryRevisionMode?: 'inherit' | 'on' | 'off'
+        jevRoutingMode?: 'inherit' | 'off' | 'suggest' | 'auto'
+        routingEngine?: 'auto' | 'jev' | 'llm'
+        routingProfile?: string
+        routingProvider?: string
+        routingModel?: string
+        routingApiMode?: string
+        routingIncludeSummary?: boolean | null
+        routingContextMessages?: number | null
+        tokenBudgetLimit?: number
+        resetTokenBudget?: boolean
     }
 
     const storage = chatServer.getStorage()
@@ -1329,7 +1363,21 @@ export async function updateRoomConfig(ctx: any) {
         summaryEveryTurns,
     ].some(value => value !== undefined)
     const hasHandoffUpdate = [agentHandoffEnabled, agentHandoffMaxDepth, agentHandoffUnlimited].some(value => value !== undefined)
-    if (!hasNameUpdate && !hasSummaryUpdate && !hasHandoffUpdate) {
+    const hasPolicyUpdate = [
+        jevSummaryReviewMode,
+        jevSummaryRevisionMode,
+        jevRoutingMode,
+        routingEngine,
+        routingProfile,
+        routingProvider,
+        routingModel,
+        routingApiMode,
+        routingIncludeSummary,
+        routingContextMessages,
+        tokenBudgetLimit,
+        resetTokenBudget,
+    ].some(value => value !== undefined)
+    if (!hasNameUpdate && !hasSummaryUpdate && !hasHandoffUpdate && !hasPolicyUpdate) {
         ctx.status = 400
         ctx.body = { error: 'No room config changes supplied' }
         return
@@ -1370,12 +1418,54 @@ export async function updateRoomConfig(ctx: any) {
         ctx.body = { error: 'agentHandoffMaxDepth must be between 1 and 100 or null' }
         return
     }
+    if (jevSummaryReviewMode !== undefined && !['inherit', 'off'].includes(jevSummaryReviewMode)) {
+        ctx.status = 400
+        ctx.body = { error: 'Invalid jevSummaryReviewMode' }
+        return
+    }
+    if (jevSummaryRevisionMode !== undefined && !['inherit', 'on', 'off'].includes(jevSummaryRevisionMode)) {
+        ctx.status = 400
+        ctx.body = { error: 'Invalid jevSummaryRevisionMode' }
+        return
+    }
+    if (jevRoutingMode !== undefined && !['inherit', 'off', 'suggest', 'auto'].includes(jevRoutingMode)) {
+        ctx.status = 400
+        ctx.body = { error: 'Invalid jevRoutingMode' }
+        return
+    }
+    if (routingEngine !== undefined && !['auto', 'jev', 'llm'].includes(routingEngine)) {
+        ctx.status = 400
+        ctx.body = { error: 'Invalid routingEngine' }
+        return
+    }
+    if (routingApiMode !== undefined && routingApiMode !== '' && !GROUP_AGENT_API_MODES.has(String(routingApiMode).trim())) {
+        ctx.status = 400
+        ctx.body = { error: 'Invalid routingApiMode' }
+        return
+    }
+    if (routingIncludeSummary !== undefined && routingIncludeSummary !== null && typeof routingIncludeSummary !== 'boolean') {
+        ctx.status = 400
+        ctx.body = { error: 'routingIncludeSummary must be a boolean or null' }
+        return
+    }
+    if (routingContextMessages !== undefined && routingContextMessages !== null
+        && (!Number.isInteger(Number(routingContextMessages)) || Number(routingContextMessages) < 0 || Number(routingContextMessages) > 30)) {
+        ctx.status = 400
+        ctx.body = { error: 'routingContextMessages must be between 0 and 30 or null' }
+        return
+    }
+    if (tokenBudgetLimit !== undefined
+        && (!Number.isInteger(Number(tokenBudgetLimit)) || Number(tokenBudgetLimit) < 0 || Number(tokenBudgetLimit) > 1_000_000_000)) {
+        ctx.status = 400
+        ctx.body = { error: 'tokenBudgetLimit must be between 0 and 1000000000' }
+        return
+    }
 
     await chatServer.getRoomSummaryService().runExclusive(roomId, () => {
         if (hasNameUpdate && normalizedName !== room.name) {
             chatServer!.updateRoomName(roomId, normalizedName)
         }
-        if (hasSummaryUpdate || hasHandoffUpdate) {
+        if (hasSummaryUpdate || hasHandoffUpdate || hasPolicyUpdate) {
             storage.updateRoomConfig(roomId, {
                 ...(hasSummaryUpdate ? {
                     summaryProfile: profile,
@@ -1387,6 +1477,18 @@ export async function updateRoomConfig(ctx: any) {
                 ...(agentHandoffEnabled !== undefined ? { agentHandoffEnabled } : {}),
                 ...(agentHandoffMaxDepth !== undefined ? { agentHandoffMaxDepth } : {}),
                 ...(agentHandoffUnlimited !== undefined ? { agentHandoffUnlimited } : {}),
+                ...(jevSummaryReviewMode !== undefined ? { jevSummaryReviewMode } : {}),
+                ...(jevSummaryRevisionMode !== undefined ? { jevSummaryRevisionMode } : {}),
+                ...(jevRoutingMode !== undefined ? { jevRoutingMode } : {}),
+                ...(routingEngine !== undefined ? { routingEngine } : {}),
+                ...(routingProfile !== undefined ? { routingProfile: String(routingProfile).trim() } : {}),
+                ...(routingProvider !== undefined ? { routingProvider: String(routingProvider).trim() } : {}),
+                ...(routingModel !== undefined ? { routingModel: String(routingModel).trim() } : {}),
+                ...(routingApiMode !== undefined ? { routingApiMode: String(routingApiMode).trim() } : {}),
+                ...(routingIncludeSummary !== undefined ? { routingIncludeSummary } : {}),
+                ...(routingContextMessages !== undefined ? { routingContextMessages } : {}),
+                ...(tokenBudgetLimit !== undefined ? { tokenBudgetLimit: Number(tokenBudgetLimit) } : {}),
+                ...(resetTokenBudget === true ? { resetTokenBudget: true } : {}),
             })
         }
     })

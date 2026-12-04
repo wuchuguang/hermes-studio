@@ -41,6 +41,8 @@ let embers = createEmbers()
 let effectFrame: number | null = null
 let effectBounds = ''
 let effectCard: HTMLElement | null = null
+let effectRect = { x: 0, y: 0, width: 0, height: 0 }
+let effectLayoutDirty = true
 let halos: HTMLElement[] = []
 let rim: HTMLElement | null = null
 let foil: HTMLElement | null = null
@@ -72,18 +74,24 @@ function paintEffects(now: number) {
   if (!layer || !card) return
   if (effectCard !== card) {
     effectCard = card
+    effectLayoutDirty = true
     halos = Array.from(card.querySelectorAll<HTMLElement>('.agent-card-halo'))
     rim = card.querySelector<HTMLElement>('.agent-card-rim')
     foil = card.querySelector<HTMLElement>('.agent-card-foil')
     foilBeams = Array.from(card.querySelectorAll<HTMLElement>('.agent-card-foil-beam'))
     sweep = card.querySelector<HTMLElement>('.agent-card-sweep')
   }
-  const root = layer.parentElement!.getBoundingClientRect()
-  const rect = card.getBoundingClientRect()
-  const bounds = `${rect.left - root.left}:${rect.top - root.top}:${rect.width}:${rect.height}`
+  if (effectLayoutDirty) {
+    const root = layer.parentElement!.getBoundingClientRect()
+    const rect = card.getBoundingClientRect()
+    effectRect = { x: rect.left - root.left, y: rect.top - root.top, width: rect.width, height: rect.height }
+    effectLayoutDirty = false
+  }
+  const rect = effectRect
+  const bounds = `${rect.x}:${rect.y}:${rect.width}:${rect.height}`
   if (bounds !== effectBounds) {
     effectBounds = bounds
-    Object.assign(layer.style, { left: `${rect.left - root.left}px`, top: `${rect.top - root.top}px`,
+    Object.assign(layer.style, { left: `${rect.x}px`, top: `${rect.y}px`,
       width: `${rect.width}px`, height: `${rect.height}px` })
   }
   emberElements.forEach((element, index) => {
@@ -153,6 +161,7 @@ let centeredLayout: { width: number; height: number; cardWidth: number } | undef
 let pointer: { id: number; x: number; left: number; moved: boolean } | null = null
 let suppressClick = false
 let rebaseFrame: number | undefined
+let selectionCommitTimer: ReturnType<typeof setTimeout> | undefined
 
 function slots() {
   return Array.from(viewport.value?.querySelectorAll<HTMLElement>('.agent-card-slot') || [])
@@ -188,7 +197,9 @@ function select(position: number) {
 
 function onScroll() {
   const el = viewport.value
-  if (!el || props.disabled || movingTo !== null) return
+  if (!el) return
+  effectLayoutDirty = true
+  if (props.disabled || movingTo !== null) return
   const middle = el.scrollLeft + el.clientWidth / 2
   const allSlots = slots()
   if (centeredLayout && (centeredLayout.width !== el.clientWidth
@@ -205,8 +216,15 @@ function onScroll() {
     if (delta < distance) { distance = delta; closest = index }
   })
   activePosition.value = closest
-  const option = cards.value[closest]
-  if (option && option.value !== props.value) emit('update:value', option.value)
+  effectLayoutDirty = true
+  // 滚动过程中只移动高亮。停稳后再改选中的智能体，避免每一帧都重算模型和重拉工作区。
+  clearTimeout(selectionCommitTimer)
+  selectionCommitTimer = setTimeout(() => {
+    selectionCommitTimer = undefined
+    if (movingTo !== null) return
+    const option = cards.value[activePosition.value]
+    if (option && option.value !== props.value) emit('update:value', option.value)
+  }, 120)
   // Rebase the repeating row without changing the position within a card.
   const count = props.options.length
   if (loop.value && (closest < count || closest >= count * 2)) {
@@ -344,7 +362,7 @@ onMounted(() => {
 })
 onUnmounted(() => {
   stopPointerDrag()
-  observer?.disconnect(); clearTimeout(selectionTimer)
+  observer?.disconnect(); clearTimeout(selectionTimer); clearTimeout(selectionCommitTimer)
   if (rebaseFrame !== undefined) cancelAnimationFrame(rebaseFrame)
   if (effectFrame !== null) cancelAnimationFrame(effectFrame)
   motionQuery?.removeEventListener('change', syncEffectMotion)

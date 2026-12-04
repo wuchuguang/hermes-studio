@@ -1,5 +1,5 @@
-// 黑白水墨 — Pure Ink
-// 纯黑白灰，无彩色
+// 暖纸 — Paper
+// 暖色纸面、青绿色点缀、大圆角。漫画风格仍用粗线和小圆角。
 // 支持 light / dark / comic 三主题
 
 // ─── CSS Custom Properties ─────────────────────────────────────
@@ -8,16 +8,20 @@
   --font-size-base: 14px;
   --studio-drawer-width: min(520px, 100vw);
   --studio-workspace-picker-width: min(520px, calc(100vw - 32px));
+  --radius-sm: 10px;
+  --radius-md: 14px;
+  --radius-lg: 20px;
+  --radius-component: 16px;
 
   // Backgrounds
-  --bg-primary: #fafafa;
-  --bg-primary-rgb: 250, 250, 250;
-  --bg-secondary: #f0f0f0;
-  --bg-sidebar: #f5f5f5;
-  --bg-card: #ffffff;
-  --bg-card-rgb: 255, 255, 255;
-  --bg-card-hover: #fafafa;
-  --bg-input: #ffffff;
+  --bg-primary: #f3efe7;
+  --bg-primary-rgb: 243, 239, 231;
+  --bg-secondary: #e7e0d4;
+  --bg-sidebar: #ebe4d8;
+  --bg-card: #fffcf8;
+  --bg-card-rgb: 255, 252, 248;
+  --bg-card-hover: #f7f2ea;
+  --bg-input: #fffcf8;
   --bg-sidebar-surface: var(--bg-card);
   --bg-sidebar-surface-rgb: var(--bg-card-rgb);
   --bg-main-surface: var(--bg-card);
@@ -30,27 +34,27 @@
   --glass-divider-color: rgba(var(--text-primary-rgb), 0.1);
 
   // Borders
-  --border-color: #e0e0e0;
-  --border-light: #ebebeb;
+  --border-color: #e3d9c8;
+  --border-light: #eee6d8;
 
   // Accent
-  --accent-primary: #333333;
-  --accent-hover: #1a1a1a;
-  --accent-muted: #888888;
+  --accent-primary: #0f6e6b;
+  --accent-hover: #0b5552;
+  --accent-muted: #6d908d;
 
   // Text
-  --text-primary: #1a1a1a;
-  --text-secondary: #666666;
-  --text-muted: #999999;
+  --text-primary: #1c1915;
+  --text-secondary: #5c564c;
+  --text-muted: #8a8175;
   --input-placeholder-color: var(--text-muted);
   --input-border-color: rgba(var(--accent-primary-rgb), 0.18);
   --input-border-hover-color: rgba(var(--accent-primary-rgb), 0.32);
   --input-border-focus-color: var(--accent-primary);
 
   // Status
-  --success: #2e7d32;
-  --error: #c62828;
-  --warning: #f57f17;
+  --success: #2f7d4a;
+  --error: #c4473a;
+  --warning: #c47b12;
 
   // Git explorer decorations (VS Code default light theme)
   --git-decoration-added: #587c0c;
@@ -61,40 +65,40 @@
   --git-decoration-conflicting: #ad0707;
 
   // Message bubbles
-  --msg-user-bg: #f5f5f5;
-  --msg-assistant-bg: #f5f5f5;
-  --msg-system-border: #bdbdbd;
+  --msg-user-bg: #e5f3f2;
+  --msg-assistant-bg: #f6f1e8;
+  --msg-system-border: #d9cfc0;
 
   // Code
-  --code-bg: #f4f4f4;
+  --code-bg: #f6f1e8;
 
   // Utility
   --text-on-accent: #ffffff;
   --text-on-overlay: #ffffff;
-  --accent-info: #4a90d9;
+  --accent-info: #2f6f9f;
 
   // RGB components (for rgba() usage)
-  --accent-primary-rgb: 51, 51, 51;
-  --accent-hover-rgb: 26, 26, 26;
-  --text-primary-rgb: 26, 26, 26;
-  --text-secondary-rgb: 102, 102, 102;
-  --text-muted-rgb: 153, 153, 153;
-  --success-rgb: 46, 125, 50;
-  --error-rgb: 198, 40, 40;
-  --warning-rgb: 245, 127, 23;
-  --accent-info-rgb: 74, 144, 217;
+  --accent-primary-rgb: 15, 110, 107;
+  --accent-hover-rgb: 11, 85, 82;
+  --text-primary-rgb: 28, 25, 21;
+  --text-secondary-rgb: 92, 86, 76;
+  --text-muted-rgb: 138, 129, 117;
+  --success-rgb: 47, 125, 74;
+  --error-rgb: 196, 71, 58;
+  --warning-rgb: 196, 123, 18;
+  --accent-info-rgb: 47, 111, 159;
 }
 
 .dark {
   // Backgrounds
-  --bg-primary: #1a1a1a;
-  --bg-primary-rgb: 26, 26, 26;
-  --bg-secondary: #252525;
-  --bg-sidebar: #202020;
-  --bg-card: #2a2a2a;
-  --bg-card-rgb: 42, 42, 42;
-  --bg-card-hover: #333333;
-  --bg-input: #2a2a2a;
+  --bg-primary: #141210;
+  --bg-primary-rgb: 20, 18, 16;
+  --bg-secondary: #1e1b17;
+  --bg-sidebar: #1a1714;
+  --bg-card: #242019;
+  --bg-card-rgb: 36, 32, 25;
+  --bg-card-hover: #2e2923;
+  --bg-input: #242019;
   --bg-sidebar-surface: var(--bg-primary);
   --bg-sidebar-surface-rgb: var(--bg-primary-rgb);
   --bg-main-surface: var(--bg-primary);
@@ -104,23 +108,23 @@
   --glass-content-bg: rgba(var(--bg-card-rgb), 0.82);
 
   // Borders
-  --border-color: #3a3a3a;
-  --border-light: #333333;
+  --border-color: #3c352c;
+  --border-light: #312c25;
 
   // Accent
-  --accent-primary: #e0e0e0;
-  --accent-hover: #f5f5f5;
-  --accent-muted: #888888;
+  --accent-primary: #7dcec6;
+  --accent-hover: #a7e4de;
+  --accent-muted: #5f8f8a;
 
   // Text
-  --text-primary: #e0e0e0;
-  --text-secondary: #a0a0a0;
-  --text-muted: #888888;
+  --text-primary: #f4efe6;
+  --text-secondary: #c4b8a8;
+  --text-muted: #8f8578;
 
   // Status
-  --success: #66bb6a;
-  --error: #ef5350;
-  --warning: #ffb74d;
+  --success: #7dcea0;
+  --error: #f08a7e;
+  --warning: #e2b15a;
 
   // Git explorer decorations (VS Code default dark theme)
   --git-decoration-added: #81b88b;
@@ -131,32 +135,36 @@
   --git-decoration-conflicting: #e4676b;
 
   // Message bubbles
-  --msg-user-bg: #292929;
-  --msg-assistant-bg: #292929;
-  --msg-system-border: #555555;
+  --msg-user-bg: #1c2c2a;
+  --msg-assistant-bg: #221f1b;
+  --msg-system-border: #5a5146;
 
   // Code
-  --code-bg: #1e1e1e;
+  --code-bg: #1c1916;
 
   // Utility
-  --text-on-accent: #1a1a1a;
+  --text-on-accent: #10211f;
   --text-on-overlay: #ffffff;
-  --accent-info: #6ba3d6;
+  --accent-info: #7eb6e0;
 
   // RGB components
-  --accent-primary-rgb: 224, 224, 224;
-  --accent-hover-rgb: 245, 245, 245;
-  --text-primary-rgb: 224, 224, 224;
-  --text-secondary-rgb: 160, 160, 160;
-  --text-muted-rgb: 136, 136, 136;
-  --success-rgb: 102, 187, 106;
-  --error-rgb: 239, 83, 80;
-  --warning-rgb: 255, 183, 77;
-  --accent-info-rgb: 107, 163, 214;
+  --accent-primary-rgb: 125, 206, 198;
+  --accent-hover-rgb: 167, 228, 222;
+  --text-primary-rgb: 244, 239, 230;
+  --text-secondary-rgb: 196, 184, 168;
+  --text-muted-rgb: 143, 133, 120;
+  --success-rgb: 125, 206, 160;
+  --error-rgb: 240, 138, 126;
+  --warning-rgb: 226, 177, 90;
+  --accent-info-rgb: 126, 182, 224;
 }
 
 .comic {
-  // Borders — bold comic outlines
+  // Borders — bold comic outlines. Keep the punchy corners even on the paper palette.
+  --radius-sm: 4px;
+  --radius-md: 6px;
+  --radius-lg: 8px;
+  --radius-component: 6px;
   --border-color: #1a1a1a;
   --border-light: #555555;
   --msg-system-border: #1a1a1a;
@@ -228,9 +236,9 @@ $header-height: 60px;
 $breakpoint-mobile: 768px;
 
 // Radius
-$radius-sm: var(--radius-sm, 6px);
-$radius-md: var(--radius-md, 8px);
-$radius-lg: var(--radius-lg, 8px);
+$radius-sm: var(--radius-sm, 10px);
+$radius-md: var(--radius-md, 14px);
+$radius-lg: var(--radius-lg, 20px);
 
 // Transition
 $transition-fast: 0.15s ease;

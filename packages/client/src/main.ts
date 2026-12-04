@@ -84,12 +84,25 @@ function renderFatalError(error: unknown): void {
   retry.type = 'button'
   retry.textContent = 'Reload'
   retry.style.cssText = 'padding:8px 14px;cursor:pointer'
-  retry.addEventListener('click', () => window.location.reload())
+  retry.addEventListener('click', () => {
+    sessionStorage.removeItem('hermes-shell-recovered')
+    const recover = (window as Window & { __hermesRecoverShell?: () => boolean }).__hermesRecoverShell
+    if (typeof recover === 'function') recover()
+    else window.location.reload()
+  })
   container.append(title, details, retry)
   root.append(container)
 }
 
+const MODULE_LOAD_FAILED = /importing a module script failed|failed to fetch dynamically imported module|error loading dynamically imported module/i
+
 void mountApp().catch(error => {
-  console.error('[client] failed to mount application', error)
+  const message = error instanceof Error ? error.message : String(error)
+  if (MODULE_LOAD_FAILED.test(message)) {
+    console.warn('[client] 模块脚本加载失败，正在清除离线缓存并重新加载', error)
+    const recover = (window as Window & { __hermesRecoverShell?: () => boolean }).__hermesRecoverShell
+    if (typeof recover === 'function' && recover()) return
+  }
+  console.error('[client] 应用挂载失败', error)
   renderFatalError(error)
 })

@@ -1,6 +1,6 @@
 import { ref } from 'vue'
 import { io, type Socket } from 'socket.io-client'
-import { getActiveProfileName, getApiKey, getBaseUrlValue } from '@/api/client'
+import { getActiveProfileName, getApiKey, getBaseUrlValue, socketAuth } from '@/api/client'
 import { onAuthInvalidated } from '@/api/auth-invalidation'
 import { socketEndpoint } from '@/utils/deployment-url'
 import { desktopBridge } from '@/utils/desktop-bridge'
@@ -63,7 +63,7 @@ export async function startRemoteBrowserRelay(): Promise<void> {
   if (generation !== startedGeneration) { await bridge.browser.setRemoteControl?.(false); return }
   const endpoint = socketEndpoint(getBaseUrlValue(), '/desktop-browser')
   const connection = io(endpoint.url, {
-    path: endpoint.path, auth: { token: getApiKey(), profile: getActiveProfileName() || 'default' },
+    path: endpoint.path, auth: socketAuth(() => ({ profile: getActiveProfileName() || 'default' })),
     transports: ['websocket'], reconnection: false, timeout: 300_000,
   })
   socket = connection

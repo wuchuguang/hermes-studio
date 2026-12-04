@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
+import { summarizeToolRunNames } from '@/utils/chat-experience'
 
 const props = defineProps<{
   runId: string
@@ -13,11 +14,7 @@ const expandedOverride = ref<boolean | null>(null)
 const expanded = computed(() => expandedOverride.value ?? !!props.active)
 watch(() => props.active, () => { expandedOverride.value = null })
 
-const toolNames = computed(() => {
-  const names = [...new Set(props.tools.map(tool => tool.toolName).filter(Boolean) as string[])]
-  const visible = names.slice(0, 3).join(' · ')
-  return names.length > 3 ? `${visible} · +${names.length - 3}` : visible
-})
+const toolNames = computed(() => summarizeToolRunNames(props.tools.map(tool => tool.toolName), 3))
 
 const hasError = computed(() => props.tools.some(tool => tool.toolStatus === 'error'))
 const hasInterrupted = computed(() => props.tools.some(tool => tool.toolStatus === 'interrupted'))

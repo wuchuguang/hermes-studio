@@ -745,7 +745,8 @@ class PiTasksBridge:
                     "status": terminal_status,
                     "message": (
                         f"📥 pi task {task.task_id} finished ({outcome_label}). "
-                        f"Run pi_dispatch_collect(id={task.task_id!r}) to inspect results."
+                        f"Run pi_dispatch_collect(id={task.task_id!r}) to inspect results, "
+                        f"verify the outcome, and update the task plan (ekko_studio_update_plan) if one is active."
                     ),
                     "event": {
                         "type": "pi_dispatch",

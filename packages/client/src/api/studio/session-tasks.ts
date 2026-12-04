@@ -29,6 +29,16 @@ export interface SessionTaskListPage {
   has_more: boolean
 }
 
+export async function fetchSessionOpenTaskCount(sessionId: string, profile?: string, signal?: AbortSignal): Promise<number> {
+  if (!sessionId.trim()) return 0
+  const params = new URLSearchParams()
+  if (profile) params.set('profile', profile)
+  const query = params.toString()
+  const url = `/api/studio/sessions/${encodeURIComponent(sessionId)}/tasks${query ? `?${query}` : ''}`
+  const result = await request<{ tasks?: Array<{ status?: string }> }>(url, { signal })
+  return (result.tasks || []).filter(task => task.status === 'open').length
+}
+
 export async function fetchSessionTasks(query: { search: string; status: string; order: string; page: number }, signal?: AbortSignal) {
   // An explicit empty profile lists all profiles available to this account.
   const params = new URLSearchParams({ profile: '', order: query.order,

@@ -14,6 +14,8 @@ export interface JevSettings {
   groupMessageRoutingEnabled: boolean
   groupHandoffReviewEnabled: boolean
   groupLoopDetectionEnabled: boolean
+  groupMessageRoutingIncludeSummary: boolean
+  groupMessageRoutingContextMessages: number
   groupMessageRoutingMinConfidence: number
   groupMessageRoutingMode: 'suggest' | 'auto'
   groupMessageRoutingTimeoutMs: number

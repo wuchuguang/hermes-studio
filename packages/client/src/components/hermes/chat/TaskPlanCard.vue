@@ -2,6 +2,7 @@
 import { computed, ref } from 'vue'
 import { useI18n } from 'vue-i18n'
 import type { TaskPlanSnapshot } from '@/utils/task-plan'
+import { buildContinueStepPrompt, dispatchChatPrefillInput } from '@/utils/chat-experience'
 
 const props = defineProps<{ plan: TaskPlanSnapshot }>()
 const { t } = useI18n()
@@ -10,6 +11,10 @@ const completed = computed(() => props.plan.plan.filter(step => step.status === 
 const stateLabel = computed(() => completed.value === props.plan.plan.length
   ? t('taskPlan.completed')
   : t(`taskPlan.${props.plan.execution_state}`))
+
+function handleContinueStep(stepText: string) {
+  dispatchChatPrefillInput(buildContinueStepPrompt(stepText))
+}
 </script>
 
 <template>
@@ -24,6 +29,14 @@ const stateLabel = computed(() => completed.value === props.plan.plan.length
         <li v-for="step in plan.plan" :key="step.id" :class="step.status">
           <span class="step-icon" aria-hidden="true">{{ step.status === 'completed' ? '✓' : step.status === 'in_progress' ? '◉' : '○' }}</span>
           <span class="step-title" dir="auto">{{ step.step }}</span>
+          <button
+            v-if="step.status !== 'completed'"
+            type="button"
+            class="step-continue"
+            @click.stop="handleContinueStep(step.step)"
+          >
+            {{ t('taskPlan.continueStep') }}
+          </button>
           <span class="step-status">{{ t(`taskPlan.${step.status}`) }}</span>
         </li>
       </ol>
@@ -45,6 +58,8 @@ li { display: flex; align-items: baseline; gap: calc(10px * var(--spacing-scale,
 .step-icon { flex: 0 0 16px; }
 .step-title { flex: 1; min-width: 0; overflow-wrap: anywhere; }
 .step-status { flex-shrink: 0; font-size: calc(var(--font-size-base, 14px) * 12 / 14); opacity: .7; }
+.step-continue { flex-shrink: 0; padding: 1px 7px; border: var(--border-width, 1px) solid var(--border-color, currentColor); border-radius: var(--radius-component, 6px); background: transparent; color: var(--accent-primary, inherit); font-size: calc(var(--font-size-base, 14px) * 11 / 14); cursor: pointer; }
+.step-continue:hover { border-color: var(--accent-primary, currentColor); }
 .completed .step-icon { color: var(--success, #2e7d32); }
 .in_progress .step-icon { color: var(--accent-primary, #333333); }
 .plan-explanation, .plan-state { margin: 8px 0 0; font-size: calc(var(--font-size-base, 14px) * 12 / 14); opacity: .7; overflow-wrap: anywhere; }

@@ -6,6 +6,7 @@ import LiveReasoningStatus from './LiveReasoningStatus.vue'
 import type { ChatAgentAvatar } from '@/utils/chat-agent-avatar'
 import MessageItem from './MessageItem.vue'
 import VirtualMessageList from './VirtualMessageList.vue'
+import { buildSteerPiPrompt, dispatchChatPrefillInput } from '@/utils/chat-experience'
 
 const props = defineProps<{
   stream: SubagentStream | null
@@ -43,6 +44,10 @@ const isPiRuntime = computed(() => {
   if (!stream) return false
   return stream.runtime === 'pi' || stream.subagentId.startsWith('pi:')
 })
+function handleSteerPi() {
+  if (!props.stream) return
+  dispatchChatPrefillInput(buildSteerPiPrompt(props.stream.subagentId, props.stream.goal))
+}
 const hasMultipleStreams = computed(() => (props.streams?.length || 0) > 1)
 
 const currentReasoningEntry = computed(() => {
@@ -227,6 +232,15 @@ onBeforeUnmount(stopElapsedTimer)
         <span v-if="stream" class="subagent-status" :class="`status-${statusKey(stream.status)}`">
           {{ statusText() }}
         </span>
+        <button
+          v-if="stream && isPiRuntime"
+          type="button"
+          class="subagent-steer"
+          :title="t('subagent.steer')"
+          @click="handleSteerPi"
+        >
+          {{ t('subagent.steer') }}
+        </button>
         <button
           v-if="stream && isRunning"
           type="button"
@@ -701,4 +715,18 @@ onBeforeUnmount(stopElapsedTimer)
     max-height: 55%;
   }
 }
+.subagent-steer {
+  padding: 3px 9px;
+  border: var(--border-width, 1px) solid $border-light;
+  border-radius: var(--radius-component, 6px);
+  background: transparent;
+  color: var(--accent-primary);
+  font-size: calc(var(--font-size-base, 14px) * 11.5 / 14);
+  cursor: pointer;
+
+  &:hover {
+    border-color: var(--accent-primary);
+  }
+}
+
 </style>

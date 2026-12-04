@@ -28,6 +28,7 @@ import './chat-agent-runtime-adapter'
 import './skill-files-adapter'
 import { setGroupChatServer } from '../modules/studio/routes/group-chat'
 import { setChatRunServer } from '../modules/studio/public/chat-run'
+import { studioRunnerClient } from '../modules/studio/public/runner'
 import { GroupChatServer } from '../modules/studio/public/group-chat'
 import {
   getGroupAgentOutboundRelayManager,
@@ -594,6 +595,38 @@ export async function bootstrap() {
   setChatRunServer(chatRunServer)
   activeGroupChatServer.setChatRunService(chatRunServer)
   chatRunServer.init()
+
+  const detachRunnerEvents = studioRunnerClient.onEvent(frame => {
+    if (!chatRunServer) return
+    if (frame.completed) {
+      chatRunServer.markExternalRunCompleted(frame.sessionId, frame.event)
+    } else {
+      chatRunServer.emitExternalEvent(frame.sessionId, frame.event, frame.payload)
+    }
+  })
+  const detachRunnerConnect = studioRunnerClient.onConnected(runs => {
+    if (!chatRunServer) return
+    for (const run of runs) {
+      if (run.running || run.processing) {
+        chatRunServer.emitExternalEvent(run.sessionId, 'run.started', {
+          event: 'run.started',
+          session_id: run.sessionId,
+          run_id: run.runId,
+          reattached: true,
+        })
+      }
+    }
+  })
+  additionalShutdownSteps.push({
+    name: 'Studio runner client',
+    close: () => {
+      detachRunnerEvents()
+      detachRunnerConnect()
+      studioRunnerClient.disconnect()
+    },
+  })
+  const runnerConnected = await studioRunnerClient.connect()
+  console.log(`[bootstrap] studio-runner ${runnerConnected ? 'attached' : 'not running (in-process fallback)'}`)
   const mobileTerminal = setupMobileTerminal(activeGroupChatServer.getIO(), context => {
     if (context.source === 'agent') {
       return context.sourceId === 'agent-management' ? { profile: context.profile, workspace: '' } : null

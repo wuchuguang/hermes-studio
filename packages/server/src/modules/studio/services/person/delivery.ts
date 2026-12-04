@@ -112,6 +112,9 @@ export function persistPersonDeliveryReply<T extends { messageId: number | undef
   return persisted
 }
 
+export const DELIVERY_RETRY_MAX = 5
+export const DELIVERY_RETRY_BACKOFF_MS = [60_000, 120_000, 240_000, 480_000, 960_000] as const
+
 export function retryPersonDelivery(claim: PersonDeliveryClaim, error: string) {
   const {userId,executionId} = claim
   const stage = personTransaction(() => {
@@ -119,8 +122,13 @@ export function retryPersonDelivery(claim: PersonDeliveryClaim, error: string) {
     if (delivery?.state !== 'queued') return
     if (finishAutomaticReview(getPersonExecution(userId,executionId),error)) return
     const stage = delivery.origin.stage
-    personDb().prepare("UPDATE person_deliveries SET state=?,error=?,updated_at=? WHERE execution_id=?")
-      .run(stage ? 'failed' : 'pending',error.slice(0,1000),Date.now(),executionId)
+    const current = personDb().prepare('SELECT retry_count FROM person_deliveries WHERE execution_id=?').get(executionId) as { retry_count?: number } | undefined
+    const nextRetries = Number(current?.retry_count || 0) + 1
+    const exhausted = nextRetries >= DELIVERY_RETRY_MAX
+    const nextState = stage || exhausted ? 'failed' : 'pending'
+    const reason = exhausted && !stage ? `${error.slice(0,900)} (delivery failed after ${DELIVERY_RETRY_MAX} attempts)` : error.slice(0,1000)
+    personDb().prepare('UPDATE person_deliveries SET state=?,error=?,retry_count=?,updated_at=? WHERE execution_id=?')
+      .run(nextState, reason, nextRetries, Date.now(), executionId)
     return stage
   })
   if (stage) failPersonStage(userId,stage,error)
@@ -154,18 +162,25 @@ export function assertPersonDeliveryOrigin(userId: number, origin?: PersonTaskOr
 }
 export async function deliverPersonResults() {
   const db = personDb()
-  const runnable = `d.state='pending' AND (d.error='' OR d.updated_at<?)
+  const now = Date.now()
+  const backoffExpr = `CASE
+    WHEN d.retry_count <= 1 THEN ${DELIVERY_RETRY_BACKOFF_MS[0]}
+    WHEN d.retry_count = 2 THEN ${DELIVERY_RETRY_BACKOFF_MS[1]}
+    WHEN d.retry_count = 3 THEN ${DELIVERY_RETRY_BACKOFF_MS[2]}
+    WHEN d.retry_count = 4 THEN ${DELIVERY_RETRY_BACKOFF_MS[3]}
+    ELSE ${DELIVERY_RETRY_BACKOFF_MS[4]} END`
+  const runnable = `d.state='pending' AND d.retry_count < ${DELIVERY_RETRY_MAX} AND (d.error='' OR (? - d.updated_at) >= ${backoffExpr})
     AND NOT EXISTS (
       SELECT 1 FROM json_each(d.wait_for_json) w JOIN person_deliveries dependency ON dependency.execution_id=w.value
       WHERE dependency.owner_user_id=d.owner_user_id AND dependency.state IN ('waiting','pending','queued')
     )`
   const candidates = db.prepare(`SELECT d.execution_id FROM person_deliveries d WHERE ${runnable}
-    ORDER BY d.updated_at LIMIT 20`).all(Date.now() - 60_000)
+    ORDER BY d.updated_at LIMIT 20`).all(now)
   for (const {execution_id} of candidates) {
     const delivery = personTransaction(() => {
       // Another admission or workflow transition can run while an earlier result joins its session.
       const row = db.prepare(`SELECT * FROM person_deliveries d WHERE ${runnable} AND d.execution_id=?`)
-        .get(Date.now() - 60_000,String(execution_id)) as {execution_id:string;owner_user_id:number;origin_json:string} | undefined
+        .get(Date.now(),String(execution_id)) as {execution_id:string;owner_user_id:number;origin_json:string} | undefined
       if (!row) return
       const {owner_user_id: userId, execution_id: executionId} = row
       if (!personDeliveryCurrent(userId,executionId)) {

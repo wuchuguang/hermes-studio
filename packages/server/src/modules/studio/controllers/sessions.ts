@@ -150,8 +150,15 @@ const LIVE_SESSION_SUMMARY_FIELDS = [
  */
 function refreshSessionSnapshot(session: any, liveById: Map<string, any>): any {
   const live = liveById.get(session.id)
-  if (!live || Number(live.message_count || 0) <= Number(session.message_count || 0)) return session
+  if (!live) return session
+  const resolvedProfile = live.profile && (!session.profile || session.profile === 'default')
+    ? live.profile
+    : session.profile
+  if (Number(live.message_count || 0) <= Number(session.message_count || 0)) {
+    return resolvedProfile !== session.profile ? { ...session, profile: resolvedProfile } : session
+  }
   const refreshed: Record<string, any> = { ...session }
+  if (resolvedProfile) refreshed.profile = resolvedProfile
   for (const field of LIVE_SESSION_SUMMARY_FIELDS) refreshed[field] = live[field]
   if (!refreshed.title && live.title) refreshed.title = live.title
   // Model/provider: state.db is the session's source of truth (the desktop owns
@@ -668,12 +675,25 @@ export async function list(ctx: any) {
   if (!source && isHermesAgentAvailable()) {
     try {
       const hermesSessions = await listHermesSessionSummaries(undefined, effectiveLimit, profile)
+      const hermesProfileById = new Map<string, string>()
+      for (const session of hermesSessions) {
+        if (session?.id && typeof session.profile === 'string' && session.profile && session.profile !== 'default') {
+          hermesProfileById.set(session.id, session.profile)
+        }
+      }
       const liveById = new Map<string, any>(hermesSessions
         .filter((session: any) => ['desktop', 'local', 'gui'].includes(session.source))
         .map((session: any) => [session.id, session]))
       // Local rows that are only snapshots of a live desktop session come first,
       // then the desktop sessions that have no local row at all.
-      allSessions = allSessions.map((session: any) => refreshSessionSnapshot(session, liveById))
+      allSessions = allSessions.map((session: any) => {
+        const refreshed = refreshSessionSnapshot(session, liveById)
+        const stateDbProfile = hermesProfileById.get(refreshed.id)
+        if (stateDbProfile && (!refreshed.profile || refreshed.profile === 'default')) {
+          return { ...refreshed, profile: stateDbProfile }
+        }
+        return refreshed
+      })
       const localIds = new Set(allSessions.map((session: any) => session.id))
       const external = [...liveById.values()]
         .filter((session: any) => !localIds.has(session.id))

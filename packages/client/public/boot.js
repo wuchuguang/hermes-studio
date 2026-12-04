@@ -45,26 +45,51 @@
   document.addEventListener('focusout', () => setTimeout(resetPan, 350))
 })()
 
-// Shell 自愈 (2026-11-25): 部署后旧壳引用已删除的 hash 资产 → 模块脚本加载失败 →
-// 白屏僵死。捕获 script 资源错误 (capture 阶段, target 是 <script> 元素本身), 清
-// SW 缓存后强刷一次 (sessionStorage 防循环)。
+// Shell 自愈: 部署后旧壳引用已删除的 hash 资产 → Safari/Chrome 模块脚本加载失败。
+// 静态 <script> 失败、动态 import() 失败、以及 SW 上报的资源 404，都清缓存后强刷一次。
 ;(() => {
   const KEY = 'hermes-shell-recovered'
-  window.addEventListener('error', (ev) => {
-    const t = ev.target || ev.srcElement
-    if (!(t instanceof HTMLScriptElement) || t.src === location.href) return
-    if (sessionStorage.getItem(KEY)) return
+  const MODULE_LOAD_FAILED = /importing a module script failed|failed to fetch dynamically imported module|error loading dynamically imported module/i
+
+  function recoverShell() {
+    if (sessionStorage.getItem(KEY)) return false
     sessionStorage.setItem(KEY, '1')
-    if (navigator.serviceWorker?.controller) {
-      navigator.serviceWorker.getRegistrations().then((regs) => {
-        for (const reg of regs) reg.unregister()
-        return caches.keys()
-      }).then((keys) => Promise.all(keys.map((k) => caches.delete(k))))
-        .finally(() => location.reload())
+    const reload = () => location.reload()
+    const clearCaches = () => caches.keys()
+      .then((keys) => Promise.all(keys.map((key) => caches.delete(key))))
+      .finally(reload)
+    if (navigator.serviceWorker) {
+      navigator.serviceWorker.getRegistrations()
+        .then((regs) => Promise.all(regs.map((reg) => reg.unregister())))
+        .then(clearCaches)
+        .catch(reload)
     } else {
-      location.reload()
+      clearCaches()
     }
+    return true
+  }
+
+  window.__hermesRecoverShell = recoverShell
+
+  window.addEventListener('error', (ev) => {
+    const target = ev.target || ev.srcElement
+    const scriptFailed = target instanceof HTMLScriptElement && target.src !== location.href
+    const message = typeof ev.message === 'string' ? ev.message : ''
+    if (!scriptFailed && !MODULE_LOAD_FAILED.test(message)) return
+    recoverShell()
   }, true)
-  // 成功启动后解除防循环标记 (应用入口里也调不到这里, 用 load 事件近似)
+
+  window.addEventListener('unhandledrejection', (ev) => {
+    const reason = ev.reason
+    const message = reason instanceof Error ? reason.message : String(reason || '')
+    if (!MODULE_LOAD_FAILED.test(message)) return
+    recoverShell()
+  })
+
+  navigator.serviceWorker?.addEventListener('message', (event) => {
+    if (event.data?.type === 'ekko:asset-missing') recoverShell()
+  })
+
+  // 成功启动后解除防循环标记，避免一次失败把后续正常刷新也锁死
   window.addEventListener('load', () => setTimeout(() => sessionStorage.removeItem(KEY), 8000))
 })()

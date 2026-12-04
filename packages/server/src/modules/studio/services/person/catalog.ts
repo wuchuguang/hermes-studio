@@ -114,8 +114,30 @@ async function effectivePersonSettingsImpl(userId: number, stored = personSettin
   const defaultAgentId = stored.settings.defaultAgentId
     && stored.settings.agents.some(agent => agent.id === stored.settings.defaultAgentId)
     ? stored.settings.defaultAgentId : null
-  return { revision: stored.revision, settings: { ...stored.settings, model, reasoningEffort, defaultAgentId } as PersonSettings,
-    inherits_global_model: !stored.settings.model, reasoning_efforts: reasoningEfforts, contextTokens,
+  let defaultModel = stored.settings.defaultModel ?? null
+  const defaultProfile = defaultModel?.profile || getActiveProfileName() || 'default'
+  const defaultCatalog = defaultProfile === profile
+    ? catalog
+    : (profiles.includes(defaultProfile) ? await personRuntime().modelConfig(defaultProfile) : null)
+  if (defaultModel) defaultModel = { ...defaultModel, ...logicalModelSelection(defaultProfile, defaultModel.provider, defaultModel.model) }
+  let effectiveDefaultModel = defaultModel
+  if (!effectiveDefaultModel && defaultCatalog?.default) {
+    const selected = logicalModelSelection(defaultProfile, defaultCatalog.default_provider, defaultCatalog.default)
+    const group = defaultCatalog.groups.find(group => (!selected.provider || group.provider === selected.provider)
+      && group.models.includes(selected.model) && personModelAllowed(group, selected.model))
+    if (group) effectiveDefaultModel = { runtime: 'ekko', mode: 'scoped', profile: defaultProfile, provider: group.provider, model: selected.model, apiMode: apiMode(group, selected.model) }
+  }
+  const defaultMeta = effectiveDefaultModel ? defaultCatalog?.groups.find(group => group.provider === effectiveDefaultModel!.provider)?.model_meta?.[effectiveDefaultModel.model] : undefined
+  const defaultReasoningEfforts = !effectiveDefaultModel || defaultMeta?.reasoning === false ? []
+    : [...PERSON_REASONING_EFFORTS].filter(effort => (defaultMeta?.reasoning_efforts ?? FALLBACK_REASONING_EFFORTS).includes(effort))
+  const defaultReasoningEffort = resolveModelReasoningEffort(stored.settings.defaultReasoningEffort || '', { reasoning_efforts: defaultReasoningEfforts }) || ''
+  const defaultNewBotAgentId = stored.settings.defaultNewBotAgentId
+    && stored.settings.agents.some(agent => agent.id === stored.settings.defaultNewBotAgentId)
+    ? stored.settings.defaultNewBotAgentId : null
+  return { revision: stored.revision, settings: { ...stored.settings, model, reasoningEffort, defaultAgentId, defaultModel, defaultReasoningEffort, defaultNewBotAgentId } as PersonSettings,
+    inherits_global_model: !stored.settings.model, reasoning_efforts: reasoningEfforts,
+    default_reasoning_efforts: defaultReasoningEfforts, default_effective_model: effectiveDefaultModel,
+    contextTokens,
     compression: { enabled: policy.enabled, threshold: stored.settings.compressionThreshold ?? policy.threshold, globalThreshold: policy.threshold } }
 }
 
@@ -153,9 +175,97 @@ async function validatePersonSelectionImpl(userId: number, selection: PersonSele
   if (personSelectionApiMode(group, selection.model, selection.apiMode, selection.runtime) !== selection.apiMode) throw personError('Model unavailable or changed', 409)
 }
 
+async function listPersonAvailableModelsImpl(
+  userId: number,
+  options: { profile?: string; runtime?: string; search?: string; offset?: number; limit?: number } = {},
+) {
+  const profiles = personProfiles(userId)
+  const requestedProfile = options.profile?.trim()
+  if (requestedProfile && !profiles.includes(requestedProfile)) {
+    throw personError('Execution resource is unavailable', 403)
+  }
+  const fallback = personSettings(userId).settings.model?.profile || getActiveProfileName() || profiles[0] || 'default'
+  const profile = requestedProfile || (profiles.includes(fallback) ? fallback : (profiles[0] || fallback))
+  const capabilities = await personCapabilitiesImpl(userId, profile)
+  const installedRuntimes = capabilities.filter(c => c.installed).map(c => c.runtime)
+  const runtime = options.runtime?.trim() || 'hermes'
+  const query = (options.search || '').trim().toLowerCase()
+  const limit = Math.max(1, Math.min(40, Math.floor(Number(options.limit) || 25)))
+  const offset = Math.max(0, Math.floor(Number(options.offset) || 0))
+
+  const entries: Array<{
+    mode: 'scoped' | 'global'
+    runtime: string
+    provider: string
+    provider_label?: string
+    model: string
+    alias?: string
+    reasoning?: boolean
+    reasoning_efforts?: string[]
+  }> = []
+
+  if (!['hermes', 'ekko'].includes(runtime)) {
+    try {
+      const native = await personRuntime().nativeModels(runtime, { userId, profile })
+      if (native.status === 'ready') {
+        for (const m of native.models) {
+          entries.push({
+            mode: 'global',
+            runtime,
+            provider: runtime,
+            model: m.id,
+            ...(m.name && m.name !== m.id ? { alias: m.name } : {}),
+            ...(m.reasoningEfforts?.length ? { reasoning: true, reasoning_efforts: m.reasoningEfforts } : {}),
+          })
+        }
+      }
+    } catch {
+      // Ignore native probe failure and fall through to scoped catalog
+    }
+  }
+
+  if (profiles.includes(profile)) {
+    const catalog = await personRuntime().modelConfig(profile)
+    for (const group of catalog.groups) {
+      for (const model of group.models) {
+        if (!personModelAllowed(group, model)) continue
+        const meta = group.model_meta?.[model]
+        entries.push({
+          mode: 'scoped',
+          runtime,
+          provider: group.provider,
+          ...(group.label && group.label !== group.provider ? { provider_label: group.label } : {}),
+          model,
+          ...(meta?.alias ? { alias: meta.alias } : {}),
+          ...(meta?.reasoning !== undefined ? { reasoning: meta.reasoning } : {}),
+          ...(meta?.reasoning_efforts?.length ? { reasoning_efforts: meta.reasoning_efforts } : {}),
+        })
+      }
+    }
+  }
+
+  const filtered = query
+    ? entries.filter(item =>
+        `${item.provider} ${item.provider_label || ''} ${item.model} ${item.alias || ''}`.toLowerCase().includes(query),
+      )
+    : entries
+
+  return {
+    profile,
+    profiles,
+    installed_runtimes: installedRuntimes,
+    runtime,
+    total: filtered.length,
+    models: filtered.slice(offset, offset + limit),
+    next_offset: offset + limit < filtered.length ? offset + limit : null,
+  }
+}
+
 export const personCapabilities = (...args: Parameters<typeof personCapabilitiesImpl>) => withProviderAccount(args[0], () => personCapabilitiesImpl(...args))
 
 export const personModelCatalog = (...args: Parameters<typeof personModelCatalogImpl>) => withProviderAccount(args[0], () => personModelCatalogImpl(...args))
+
+export const listPersonAvailableModels = (...args: Parameters<typeof listPersonAvailableModelsImpl>) => withProviderAccount(args[0], () => listPersonAvailableModelsImpl(...args))
 
 export const effectivePersonSettings = (...args: Parameters<typeof effectivePersonSettingsImpl>) => withProviderAccount(args[0], () => effectivePersonSettingsImpl(...args))
 

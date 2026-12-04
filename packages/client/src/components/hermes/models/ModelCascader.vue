@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { providerModelApiMode } from '@/utils/codingAgentProviders'
-import { computed, nextTick, ref, useId, watch } from 'vue'
+import { computed, nextTick, ref, shallowRef, useId, watch } from 'vue'
 import { NButton, NInput, NModal, NSpin } from 'naive-ui'
 import { useI18n } from 'vue-i18n'
 import type { AvailableModelGroup } from '@/api/hermes/system'
@@ -20,9 +20,10 @@ const props = withDefaults(defineProps<{
   removableCustom?: boolean
   closeOnSelect?: boolean
   title?: string
+  heading?: string
   customModels?: Record<string, string[]>
   displayName?: (model: string, provider: string) => string
-}>(), { provider: '', model: '', show: undefined, triggerElement: null, allowMoa: false, closeOnSelect: true, title: '' })
+}>(), { provider: '', model: '', show: undefined, triggerElement: null, allowMoa: false, closeOnSelect: true, title: '', heading: '' })
 const emit = defineEmits<{
   'update:show': [show: boolean]
   select: [value: { provider: string; model: string; apiMode?: ProviderApiMode }]
@@ -52,6 +53,55 @@ const groups = computed(() => modelCascaderGroups(
   props.displayName ?? appStore.displayModelName,
 ))
 const activeGroup = computed(() => groups.value.find(group => group.provider === activeProvider.value) || groups.value[0])
+const MODEL_ROW_HEIGHT = 48
+const MODEL_WINDOW = 80
+const MODEL_WINDOW_THRESHOLD = 120
+const modelScrollTop = shallowRef(0)
+let pinningSelection = false
+const listedModels = computed(() => activeGroup.value?.models || [])
+const windowedModels = computed(() => listedModels.value.length > MODEL_WINDOW_THRESHOLD)
+const modelWindowStart = computed(() => {
+  if (!windowedModels.value) return 0
+  const start = Math.floor(modelScrollTop.value / MODEL_ROW_HEIGHT) - 12
+  const maxStart = Math.max(0, listedModels.value.length - MODEL_WINDOW)
+  return Math.max(0, Math.min(start, maxStart))
+})
+const visibleModels = computed(() => windowedModels.value
+  ? listedModels.value.slice(modelWindowStart.value, modelWindowStart.value + MODEL_WINDOW)
+  : listedModels.value)
+const modelOffset = computed(() => windowedModels.value ? modelWindowStart.value * MODEL_ROW_HEIGHT : 0)
+const modelPad = computed(() => windowedModels.value
+  ? Math.max(0, listedModels.value.length - modelWindowStart.value - visibleModels.value.length) * MODEL_ROW_HEIGHT
+  : 0)
+
+function modelPane() {
+  return panel.value?.querySelector<HTMLElement>('.model-cascader-models') || null
+}
+function resetModelScroll() {
+  modelScrollTop.value = 0
+  const pane = modelPane()
+  if (pane) pane.scrollTop = 0
+}
+function onModelsScroll(event: Event) {
+  if (!windowedModels.value) return
+  const top = (event.currentTarget as HTMLElement).scrollTop
+  const start = Math.floor(top / MODEL_ROW_HEIGHT) - 12
+  const current = Math.floor(modelScrollTop.value / MODEL_ROW_HEIGHT) - 12
+  if (start !== current) modelScrollTop.value = top
+}
+async function revealModel(model: string) {
+  const index = listedModels.value.indexOf(model)
+  if (index < 0) return
+  const pane = modelPane()
+  if (!pane) return
+  if (windowedModels.value) {
+    const top = index * MODEL_ROW_HEIGHT
+    pane.scrollTop = top
+    modelScrollTop.value = top
+    await nextTick()
+  }
+  pane.querySelector<HTMLElement>(`[data-model="${CSS.escape(model)}"] .model-cascader-item:not(:disabled)`)?.focus()
+}
 
 function setShow(show: boolean) {
   if (props.loading || (show && props.disabled)) return
@@ -61,9 +111,20 @@ function setShow(show: boolean) {
 watch(shown, async show => {
   if (!show) return
   returnFocus = props.triggerElement || (document.activeElement instanceof HTMLElement ? document.activeElement : null)
+  pinningSelection = true
   search.value = ''
   activeProvider.value = props.provider || props.groups[0]?.provider || ''
+  modelScrollTop.value = 0
   await nextTick()
+  const selectedIndex = props.provider === activeProvider.value ? listedModels.value.indexOf(props.model) : -1
+  if (selectedIndex > 0 && windowedModels.value) {
+    const pane = modelPane()
+    const top = selectedIndex * MODEL_ROW_HEIGHT
+    if (pane) pane.scrollTop = top
+    modelScrollTop.value = top
+    await nextTick()
+  }
+  pinningSelection = false
   focusPanel()
 })
 // Capture focus before Escape can reach an underlying mobile drawer.
@@ -77,12 +138,24 @@ function restoreFocus() {
   if (!shown.value && document.activeElement === document.body) returnFocus?.focus()
 }
 watch(groups, value => {
-  if (!value.some(group => group.provider === activeProvider.value)) activeProvider.value = value[0]?.provider || ''
+  if (value.some(group => group.provider === activeProvider.value)) return
+  activeProvider.value = value.find(group => group.provider === props.provider)?.provider || value[0]?.provider || ''
+  resetModelScroll()
+})
+watch(search, () => {
+  if (shown.value && !pinningSelection) resetModelScroll()
+})
+watch(() => props.provider, provider => {
+  if (!shown.value || !provider || provider === activeProvider.value) return
+  if (!groups.value.some(group => group.provider === provider)) return
+  activeProvider.value = provider
+  resetModelScroll()
 })
 
 function selectProvider(provider: string) {
-  if (props.loading) return
+  if (props.loading || provider === activeProvider.value) return
   activeProvider.value = provider
+  resetModelScroll()
 }
 function selectModel(model: string) {
   const group = activeGroup.value
@@ -112,6 +185,17 @@ function focusColumn(column: 'providers' | 'models') {
 function navigate(event: KeyboardEvent, column: 'providers' | 'models') {
   if (event.key === 'ArrowRight' && column === 'providers') { event.preventDefault(); focusColumn('models'); return }
   if (event.key === 'ArrowLeft' && column === 'models') { event.preventDefault(); focusColumn('providers'); return }
+  if (column === 'models' && windowedModels.value && ['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(event.key)) {
+    event.preventDefault()
+    const models = listedModels.value
+    if (!models.length) return
+    const current = (event.target as HTMLElement).closest('[data-model]')?.getAttribute('data-model') || ''
+    const index = models.indexOf(current)
+    const next = event.key === 'Home' ? 0 : event.key === 'End' ? models.length - 1 : index + (event.key === 'ArrowDown' ? 1 : -1)
+    const clamped = (next + models.length) % models.length
+    void revealModel(models[clamped] || '')
+    return
+  }
   if (!['ArrowDown', 'ArrowUp', 'Home', 'End'].includes(event.key)) return
   event.preventDefault()
   const className = column === 'providers' ? 'model-cascader-provider' : 'model-cascader-item'
@@ -138,13 +222,15 @@ async function openWithKeyboard(event: KeyboardEvent) {
     :mask-closable="!loading" :close-on-esc="!loading" :closable="false" :bordered="false" :auto-focus="false"
     @update:show="setShow" @after-leave="restoreFocus"
   >
-    <div ref="panel" class="model-cascader" role="group" :aria-label="title || t('models.title')" tabindex="-1" @keydown.esc="dismiss">
+    <div ref="panel" class="model-cascader" role="group" :aria-label="title || heading || t('models.title')" tabindex="-1" @keydown.esc="dismiss">
+      <div v-if="heading" class="model-cascader-title">{{ heading }}</div>
       <div class="model-cascader-search">
         <NInput v-model:value="search" :theme-overrides="inputThemeOverrides" :placeholder="t('models.searchPlaceholder')" :disabled="loading" clearable size="small" @keydown.down.prevent="focusColumn('providers')">
           <template #prefix>
             <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true"><circle cx="10.5" cy="10.5" r="6.5" /><path d="m16 16 4.5 4.5" /></svg>
           </template>
         </NInput>
+        <slot name="toolbar" />
         <NButton class="model-cascader-close" size="small" quaternary circle :disabled="loading" :aria-label="t('common.close')" :title="t('common.close')" @click="setShow(false)">
           <template #icon>
             <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18" /></svg>
@@ -164,9 +250,10 @@ async function openWithKeyboard(event: KeyboardEvent) {
             </button>
           </div>
           <div class="model-cascader-model-pane">
-            <div :id="menuId" class="model-cascader-column model-cascader-models" role="menu" :aria-label="t('models.title')" @keydown="navigate($event, 'models')">
-              <div class="model-cascader-heading" :title="activeGroup?.label">{{ activeGroup?.label || t('models.title') }}</div>
-              <div v-for="model in activeGroup?.models || []" :key="model" class="model-cascader-model-row">
+            <div class="model-cascader-heading" :title="activeGroup?.label">{{ activeGroup?.label || t('models.title') }}</div>
+            <div :id="menuId" class="model-cascader-column model-cascader-models" role="menu" :aria-label="t('models.title')" @scroll="onModelsScroll" @keydown="navigate($event, 'models')">
+              <div v-if="windowedModels" class="model-cascader-spacer" :style="{ height: `${modelOffset}px` }" aria-hidden="true" />
+              <div v-for="model in visibleModels" :key="model" class="model-cascader-model-row" :class="{ 'is-windowed': windowedModels }" :data-model="model">
                 <button type="button" role="menuitemradio" class="model-cascader-item"
                   :class="{ active: model === props.model && activeGroup?.provider === props.provider }"
                   :aria-checked="model === props.model && activeGroup?.provider === props.provider"
@@ -187,7 +274,8 @@ async function openWithKeyboard(event: KeyboardEvent) {
                 <button v-if="removableCustom && isCustom(model)" class="model-cascader-remove" type="button" :disabled="loading"
                   :aria-label="t('models.removeCustomModel')" :title="t('models.removeCustomModel')" @click="appStore.removeCustomModel(model, activeGroup!.provider)">×</button>
               </div>
-              <div v-if="!activeGroup?.models.length" class="model-cascader-empty">{{ search ? t('models.noResults') : t('models.noModels') }}<slot name="empty" /></div>
+              <div v-if="windowedModels" class="model-cascader-spacer" :style="{ height: `${modelPad}px` }" aria-hidden="true" />
+              <div v-if="!listedModels.length" class="model-cascader-empty">{{ search ? t('models.noResults') : t('models.noModels') }}<slot name="empty" /></div>
             </div>
           </div>
         </div>
@@ -201,6 +289,7 @@ async function openWithKeyboard(event: KeyboardEvent) {
 @use '@/styles/variables' as *;
 .model-cascader-modal { background: var(--theme-card-bg, $bg-card); border-radius: var(--radius-component, 14px); overflow: hidden; }
 .model-cascader { display: flex; flex-direction: column; width: 100%; min-height: 0; color: $text-primary; outline: none; }
+.model-cascader-title { padding: 14px 14px 0; flex-shrink: 0; color: $text-primary; font-size: calc(var(--font-size-base, 14px) * 16 / 14); font-weight: 600; }
 .model-cascader-search { display: flex; align-items: center; gap: calc(8px * var(--spacing-scale, 1)); padding: 14px; flex-shrink: 0; }
 .model-cascader-search :deep(.n-input) { flex: 1; min-width: 0; }
 .model-cascader-close { flex-shrink: 0; }
@@ -209,8 +298,10 @@ async function openWithKeyboard(event: KeyboardEvent) {
 .model-cascader-columns { display: grid; grid-template-columns: minmax(0, 38%) minmax(0, 1fr); height: 100%; min-height: 0; }
 .model-cascader-column { overflow-y: auto; overscroll-behavior: contain; scrollbar-width: thin; padding: calc(6px * var(--spacing-scale, 1)); min-width: 0; min-height: 0; }
 .model-cascader-model-pane { display: flex; flex-direction: column; min-width: 0; min-height: 0; border-inline-start: var(--border-width, 1px) solid $border-color; overflow: hidden; }
-.model-cascader-models { flex: 1; }
-.model-cascader-heading { padding: calc(6px * var(--spacing-scale, 1)) calc(8px * var(--spacing-scale, 1)) calc(8px * var(--spacing-scale, 1)); color: $text-muted; font-size: calc(var(--font-size-base, 14px) * 11 / 14); font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.model-cascader-models { flex: 1; overflow-anchor: none; }
+.model-cascader-heading { flex-shrink: 0; padding: calc(6px * var(--spacing-scale, 1)) calc(8px * var(--spacing-scale, 1)) calc(8px * var(--spacing-scale, 1)); color: $text-muted; font-size: calc(var(--font-size-base, 14px) * 11 / 14); font-weight: 500; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.model-cascader-model-row.is-windowed { height: 48px; overflow: hidden; }
+.model-cascader-model-row.is-windowed .model-cascader-item { height: 100%; overflow: hidden; }
 .model-cascader-provider, .model-cascader-item { display: flex; align-items: center; gap: calc(6px * var(--spacing-scale, 1)); width: 100%; padding: calc(8px * var(--spacing-scale, 1)); border: 0; border-radius: $radius-sm; background: transparent; color: $text-secondary; cursor: pointer; text-align: start; font: inherit; font-size: calc(var(--font-size-base, 14px) * 12 / 14);
   &:hover:not(:disabled) { background: $bg-secondary; color: $text-primary; }
   &:focus-visible { outline: 2px solid $accent-primary; outline-offset: -2px; }

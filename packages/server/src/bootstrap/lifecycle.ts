@@ -1,4 +1,5 @@
 import { codingAgentRunManager } from '../modules/coding-agents/services/runtime/run-manager'
+import { studioRunnerClient } from '../modules/studio/public/runner'
 import { shutdownDshManagement } from '../modules/coding-agents/services/dsh/management'
 import { shutdownDshPluginOperations } from '../modules/coding-agents/services/dsh/plugins'
 import { forceStopManagedGateways, shutdownManagedGateways } from '../modules/hermes/services/gateway/runner'
@@ -187,7 +188,11 @@ export function createShutdownHandler(
           ))).then(() => undefined))
         }
       } finally {
-        await runShutdownStep('Global Ekko agent', () => closeGlobalEkkoAgent())
+        if (!studioRunnerClient.isConnected()) {
+          await runShutdownStep('Global Ekko agent', () => closeGlobalEkkoAgent())
+        } else {
+          logger.info('Leaving Global Ekko agent running in studio-runner across Web UI shutdown')
+        }
         await runShutdownStep('Database', () => closeDb())
         clearTimeout(forceExitTimer)
         logger.info({ durationMs: Date.now() - shutdownStartedAt }, 'Shutdown cleanup complete')

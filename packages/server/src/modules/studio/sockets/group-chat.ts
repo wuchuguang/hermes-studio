@@ -38,7 +38,7 @@ import { getUserAvatar } from '../public/users'
 import { config } from '../public/config'
 import { createSocketIoCorsOrigin, shouldRejectUpgradeOrigin } from '../public/security'
 import { paginateRecentGroupMessagesCanonical, sliceGroupMessagesCanonical, type GroupMessageCursorCutoff } from '../services/group-chat/group-message-ordering'
-import { GroupRoomSummaryService, type GroupRoomSummary } from '../services/group-chat/room-summary'
+import { cleanGroupMessages, GroupRoomSummaryService, type GroupRoomSummary } from '../services/group-chat/room-summary'
 import { GroupMessageRoutingService, type GroupRoutingDecision } from '../services/group-chat/message-routing'
 import { GroupSummaryReviewService, type GroupSummaryReviewRecord } from '../services/group-chat/summary-review'
 import { isAgentMentioned, isAllAgentsMentioned, isReservedMentionName, resolveMentionTargets } from '../services/group-chat/mention-routing'
@@ -367,6 +367,18 @@ export interface RoomInfo {
     agentHandoffEnabled: number
     agentHandoffMaxDepth: number | null
     agentHandoffUnlimited: number
+    jevSummaryReviewMode: 'inherit' | 'off'
+    jevSummaryRevisionMode: 'inherit' | 'on' | 'off'
+    jevRoutingMode: 'inherit' | 'off' | 'suggest' | 'auto'
+    routingEngine: 'auto' | 'jev' | 'llm'
+    routingProfile: string
+    routingProvider: string
+    routingModel: string
+    routingApiMode: string
+    routingIncludeSummary: number | null
+    routingContextMessages: number | null
+    tokenBudgetLimit: number
+    tokenBudgetUsed: number
     createdAt: number
     lastActiveAt?: number
 }
@@ -397,6 +409,18 @@ const ROOM_SELECT_COLUMNS = [
     'agentHandoffEnabled',
     'agentHandoffMaxDepth',
     'agentHandoffUnlimited',
+    'jevSummaryReviewMode',
+    'jevSummaryRevisionMode',
+    'jevRoutingMode',
+    'routingEngine',
+    'routingProfile',
+    'routingProvider',
+    'routingModel',
+    'routingApiMode',
+    'routingIncludeSummary',
+    'routingContextMessages',
+    'tokenBudgetLimit',
+    'tokenBudgetUsed',
     'createdAt',
 ].join(', ')
 
@@ -469,6 +493,18 @@ export interface RoomAgentHandoffConfig {
     agentHandoffEnabled?: boolean
     agentHandoffMaxDepth?: number | null
     agentHandoffUnlimited?: boolean
+    jevSummaryReviewMode?: 'inherit' | 'off'
+    jevSummaryRevisionMode?: 'inherit' | 'on' | 'off'
+    jevRoutingMode?: 'inherit' | 'off' | 'suggest' | 'auto'
+    routingEngine?: 'auto' | 'jev' | 'llm'
+    routingProfile?: string
+    routingProvider?: string
+    routingModel?: string
+    routingApiMode?: string
+    routingIncludeSummary?: boolean | null
+    routingContextMessages?: number | null
+    tokenBudgetLimit?: number
+    resetTokenBudget?: boolean
 }
 
 interface SaveWorkspaceDiffMessageArgs {
@@ -1141,21 +1177,67 @@ export class ChatStorage {
     updateRoomConfig(roomId: string, config: RoomSummaryConfig & RoomAgentHandoffConfig): void {
         const sets: string[] = []
         const vals: any[] = []
-        if (config.summaryProfile !== undefined) { sets.push('summaryProfile = ?'); vals.push(config.summaryProfile) }
-        if (config.summaryProvider !== undefined) { sets.push('summaryProvider = ?'); vals.push(config.summaryProvider) }
-        if (config.summaryModel !== undefined) { sets.push('summaryModel = ?'); vals.push(config.summaryModel) }
-        if (config.summaryApiMode !== undefined) { sets.push('summaryApiMode = ?'); vals.push(config.summaryApiMode) }
-        if (config.summaryEveryTurns !== undefined) { sets.push('summaryEveryTurns = ?'); vals.push(config.summaryEveryTurns) }
+        let bumpSummaryGeneration = false
+        if (config.summaryProfile !== undefined) { sets.push('summaryProfile = ?'); vals.push(config.summaryProfile); bumpSummaryGeneration = true }
+        if (config.summaryProvider !== undefined) { sets.push('summaryProvider = ?'); vals.push(config.summaryProvider); bumpSummaryGeneration = true }
+        if (config.summaryModel !== undefined) { sets.push('summaryModel = ?'); vals.push(config.summaryModel); bumpSummaryGeneration = true }
+        if (config.summaryApiMode !== undefined) { sets.push('summaryApiMode = ?'); vals.push(config.summaryApiMode); bumpSummaryGeneration = true }
+        if (config.summaryEveryTurns !== undefined) { sets.push('summaryEveryTurns = ?'); vals.push(config.summaryEveryTurns); bumpSummaryGeneration = true }
         if (config.agentHandoffEnabled !== undefined) { sets.push('agentHandoffEnabled = ?'); vals.push(config.agentHandoffEnabled ? 1 : 0) }
         if (config.agentHandoffMaxDepth !== undefined) {
             sets.push('agentHandoffMaxDepth = ?')
             vals.push(config.agentHandoffMaxDepth == null ? null : Math.max(1, Math.floor(Number(config.agentHandoffMaxDepth))))
         }
         if (config.agentHandoffUnlimited !== undefined) { sets.push('agentHandoffUnlimited = ?'); vals.push(config.agentHandoffUnlimited ? 1 : 0) }
+        if (config.jevSummaryReviewMode !== undefined) { sets.push('jevSummaryReviewMode = ?'); vals.push(config.jevSummaryReviewMode) }
+        if (config.jevSummaryRevisionMode !== undefined) { sets.push('jevSummaryRevisionMode = ?'); vals.push(config.jevSummaryRevisionMode) }
+        if (config.jevRoutingMode !== undefined) { sets.push('jevRoutingMode = ?'); vals.push(config.jevRoutingMode) }
+        if (config.routingEngine !== undefined) { sets.push('routingEngine = ?'); vals.push(config.routingEngine) }
+        if (config.routingProfile !== undefined) { sets.push('routingProfile = ?'); vals.push(config.routingProfile) }
+        if (config.routingProvider !== undefined) { sets.push('routingProvider = ?'); vals.push(config.routingProvider) }
+        if (config.routingModel !== undefined) { sets.push('routingModel = ?'); vals.push(config.routingModel) }
+        if (config.routingApiMode !== undefined) { sets.push('routingApiMode = ?'); vals.push(config.routingApiMode) }
+        if (config.routingIncludeSummary !== undefined) {
+            sets.push('routingIncludeSummary = ?')
+            vals.push(config.routingIncludeSummary === null ? null : (config.routingIncludeSummary ? 1 : 0))
+        }
+        if (config.routingContextMessages !== undefined) {
+            sets.push('routingContextMessages = ?')
+            vals.push(config.routingContextMessages === null ? null : Math.max(0, Math.min(30, Math.floor(Number(config.routingContextMessages)))))
+        }
+        if (config.tokenBudgetLimit !== undefined) {
+            sets.push('tokenBudgetLimit = ?')
+            vals.push(Math.max(0, Math.floor(Number(config.tokenBudgetLimit || 0))))
+        }
+        if (config.resetTokenBudget === true) {
+            sets.push('tokenBudgetUsed = 0')
+        }
         if (sets.length === 0) return
-        sets.push('summaryGeneration = summaryGeneration + 1')
+        if (bumpSummaryGeneration) sets.push('summaryGeneration = summaryGeneration + 1')
         vals.push(roomId)
         this.db()?.prepare(`UPDATE gc_rooms SET ${sets.join(', ')} WHERE id = ?`).run(...vals)
+    }
+
+    isRoomTokenBudgetExceeded(roomId: string): boolean {
+        const room = this.getRoom(roomId)
+        const limit = Math.max(0, Math.floor(Number(room?.tokenBudgetLimit || 0)))
+        if (limit <= 0) return false
+        const used = Math.max(0, Math.floor(Number(room?.tokenBudgetUsed || 0)))
+        return used >= limit
+    }
+
+    getRecentRoutingMessages(roomId: string, beforeMessageId: string, limit: number): Array<{ senderName: string; role?: string; content: string; timestamp: number }> {
+        const capped = Math.max(0, Math.min(30, Math.floor(Number(limit || 0))))
+        if (capped <= 0) return []
+        const all = cleanGroupMessages(this.getMessagesForContext(roomId))
+        const index = all.findIndex(item => item.id === beforeMessageId)
+        const prior = index >= 0 ? all.slice(0, index) : all
+        return prior.slice(-capped).map(item => ({
+            senderName: item.senderName,
+            role: item.role,
+            content: item.content,
+            timestamp: item.timestamp,
+        }))
     }
 
     getRoomAgentHandoffPolicy(roomId: string): GroupChatAgentHandoffPolicy {
@@ -1167,23 +1249,32 @@ export class ChatStorage {
         }, process.env.HERMES_GROUP_CHAT_MAX_AGENT_MENTION_DEPTH)
     }
 
-    recordHandoffStop(roomId: string, chainId: string, sourceMessageId: string, depth: number, targetAgentId: string, policy: GroupChatAgentHandoffPolicy): void {
+    recordHandoffStop(
+        roomId: string,
+        chainId: string,
+        sourceMessageId: string,
+        depth: number,
+        targetAgentId: string,
+        policy: GroupChatAgentHandoffPolicy,
+        stopReason: 'max_depth' | 'budget_exceeded' = 'max_depth',
+    ): void {
         const now = Date.now()
         const targetSnapshot = JSON.stringify(this.getHandoffTargetSnapshot(roomId, targetAgentId) || {})
         this.db()?.prepare(
             `INSERT INTO gc_handoff_chains
               (chainId, roomId, sourceMessageId, currentDepth, maxDepth, unlimited, targetAgentId, targetSnapshot, status, stopReason, createdAt, updatedAt)
-             VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'stopped', 'max_depth', ?, ?)
+             VALUES (?, ?, ?, ?, ?, ?, ?, ?, 'stopped', ?, ?, ?)
              ON CONFLICT(chainId) DO UPDATE SET
                currentDepth = excluded.currentDepth,
                targetAgentId = excluded.targetAgentId,
                targetSnapshot = excluded.targetSnapshot,
+               stopReason = excluded.stopReason,
                updatedAt = excluded.updatedAt
              WHERE gc_handoff_chains.status = 'stopped'
-               AND gc_handoff_chains.stopReason = 'max_depth'
+               AND gc_handoff_chains.stopReason IN ('max_depth', 'budget_exceeded')
                AND gc_handoff_chains.continueUsed = 0
                AND gc_handoff_chains.attemptId IS NULL`
-        ).run(chainId, roomId, sourceMessageId, depth, policy.maxDepth, policy.unlimited ? 1 : 0, targetAgentId, targetSnapshot, now, now)
+        ).run(chainId, roomId, sourceMessageId, depth, policy.maxDepth, policy.unlimited ? 1 : 0, targetAgentId, targetSnapshot, stopReason, now, now)
     }
 
     getHandoffChain(roomId: string, chainId: string): any | null {
@@ -2269,17 +2360,22 @@ export class ChatStorage {
         return Math.max(0, total)
     }
 
-    saveMessageAndRefreshRoom(msg: ChatMessage, options: { preserveExistingTimestamp?: boolean } = {}): { message: ChatMessage; totalTokens: number } {
+    saveMessageAndRefreshRoom(msg: ChatMessage, options: { preserveExistingTimestamp?: boolean } = {}): { message: ChatMessage; totalTokens: number; tokenBudgetUsed?: number } {
         const db = this.db()
         if (!db) return { message: msg, totalTokens: 0 }
         db.exec('SAVEPOINT group_message_save')
         try {
             const existing = this.getMessage(msg.id)
+            let runUsageTokenDelta = 0
             if (msg.tool_name === 'run_usage' || existing?.tool_name === 'run_usage') {
                 const usage = msg.role === 'tool' ? parseGroupRunUsage(msg.content) : null
                 if (!usage || msg.run_id !== usage.runId) throw new Error('Invalid group run usage')
                 if (existing && (existing.roomId !== msg.roomId || existing.senderId !== msg.senderId
                     || existing.run_id !== msg.run_id)) throw new Error('Group run usage identity mismatch')
+                const prevUsage = existing ? parseGroupRunUsage(existing.content) : null
+                const prevTokens = Math.max(0, Math.floor(Number(prevUsage?.inputTokens || 0) + Number(prevUsage?.outputTokens || 0)))
+                const nextTokens = Math.max(0, Math.floor(Number(usage.inputTokens || 0) + Number(usage.outputTokens || 0)))
+                if (nextTokens > prevTokens) runUsageTokenDelta = nextTokens - prevTokens
                 msg = { ...msg, content: JSON.stringify(usage), ...(existing ? { timestamp: existing.timestamp } : {}) }
             }
             if (msg.tool_name === 'task_plan' || existing?.tool_name === 'task_plan') {
@@ -2327,6 +2423,10 @@ export class ChatStorage {
                 nextIds,
             )
             this.updateRoomTotalTokens(msg.roomId, totalTokens)
+            if (runUsageTokenDelta > 0) {
+                db.prepare('UPDATE gc_rooms SET tokenBudgetUsed = tokenBudgetUsed + ? WHERE id = ?').run(runUsageTokenDelta, msg.roomId)
+            }
+            const tokenBudgetUsed = Number((db.prepare('SELECT tokenBudgetUsed FROM gc_rooms WHERE id = ?').get(msg.roomId) as any)?.tokenBudgetUsed || 0)
             if (movedFromRoomId && previousSourceIds) {
                 const nextSourceIds = this.contextWindowMessageIdsForTokenDelta(movedFromRoomId)
                 const sourceTotalTokens = this.incrementalRoomTotalTokens(
@@ -2340,7 +2440,7 @@ export class ChatStorage {
                 this.updateRoomTotalTokens(movedFromRoomId, sourceTotalTokens)
             }
             db.exec('RELEASE group_message_save')
-            return { message: storedMessage, totalTokens }
+            return { message: storedMessage, totalTokens, tokenBudgetUsed }
         } catch (err) {
             try { db.exec('ROLLBACK TO group_message_save'); db.exec('RELEASE group_message_save') } catch { /* ignore */ }
             throw err
@@ -2397,7 +2497,7 @@ export class ChatStorage {
             db.prepare('DELETE FROM gc_context_snapshots WHERE roomId = ?').run(roomId)
             db.prepare('DELETE FROM gc_summary_reviews WHERE roomId = ?').run(roomId)
             db.prepare('DELETE FROM gc_room_summaries WHERE roomId = ?').run(roomId)
-            db.prepare('UPDATE gc_rooms SET totalTokens = 0, sessionSeed = ?, summaryGeneration = summaryGeneration + 1 WHERE id = ?').run(`${Date.now().toString(36)}${Math.random().toString(36).slice(2, 8)}`, roomId)
+            db.prepare('UPDATE gc_rooms SET totalTokens = 0, tokenBudgetUsed = 0, sessionSeed = ?, summaryGeneration = summaryGeneration + 1 WHERE id = ?').run(`${Date.now().toString(36)}${Math.random().toString(36).slice(2, 8)}`, roomId)
         })
     }
 
@@ -2423,6 +2523,8 @@ export class ChatStorage {
     claimAndEnqueueAutoRouting(decision: GroupRoutingDecision, requesterMemberId: string, text: string): GroupRoutingDecision | null {
         const db=this.db();if(!db||!decision.targetAgentId||!decision.targetAgentName)return null
         try{return this.withImmediateTransaction(db,()=>{if(db.prepare('SELECT 1 FROM gc_message_routing_claims WHERE messageId=?').get(decision.messageId))return null
+          const roomBudget = db.prepare('SELECT tokenBudgetLimit, tokenBudgetUsed FROM gc_rooms WHERE id = ?').get(decision.roomId) as any
+          if (roomBudget && Number(roomBudget.tokenBudgetLimit || 0) > 0 && Number(roomBudget.tokenBudgetUsed || 0) >= Number(roomBudget.tokenBudgetLimit || 0)) return null
           const context = db.prepare('SELECT * FROM gc_message_routing_contexts WHERE messageId = ? AND roomId = ? AND requesterMemberId = ?').get(decision.messageId, decision.roomId, requesterMemberId) as any
           const message = db.prepare('SELECT id, roomId, senderId, content, mentions, timestamp FROM gc_messages WHERE id = ?').get(decision.messageId) as any
           const member = db.prepare('SELECT 1 FROM gc_room_members WHERE roomId = ? AND userId = ?').get(decision.roomId, requesterMemberId)
@@ -3858,6 +3960,18 @@ export class GroupChatServer {
             agentHandoffEnabled: room.agentHandoffEnabled,
             agentHandoffMaxDepth: room.agentHandoffMaxDepth,
             agentHandoffUnlimited: room.agentHandoffUnlimited,
+            jevSummaryReviewMode: room.jevSummaryReviewMode,
+            jevSummaryRevisionMode: room.jevSummaryRevisionMode,
+            jevRoutingMode: room.jevRoutingMode,
+            routingEngine: room.routingEngine,
+            routingProfile: room.routingProfile,
+            routingProvider: room.routingProvider,
+            routingModel: room.routingModel,
+            routingApiMode: room.routingApiMode,
+            routingIncludeSummary: room.routingIncludeSummary,
+            routingContextMessages: room.routingContextMessages,
+            tokenBudgetLimit: room.tokenBudgetLimit,
+            tokenBudgetUsed: room.tokenBudgetUsed,
         })
         return room
     }
@@ -4981,12 +5095,13 @@ export class GroupChatServer {
         }
         const savedMsg = saved.message
         const totalTokens = saved.totalTokens
+        const tokenBudgetUsed = Number((saved as { tokenBudgetUsed?: number }).tokenBudgetUsed ?? this.storage.getRoom(roomId)?.tokenBudgetUsed ?? 0)
 
         this.streamSnapshots?.persisted(savedMsg)
 
         this.nsp.to(roomId).emit('message', buildOutboundGroupMessage(savedMsg))
         this.notifyGroupReply(roomId, savedMsg)
-        this.nsp.to(roomId).emit('room_updated', { roomId, totalTokens })
+        this.nsp.to(roomId).emit('room_updated', { roomId, totalTokens, tokenBudgetUsed })
         ack?.({ id: savedMsg.id })
 
         const structuredAgentTargetId = isAgentReply && Array.isArray(savedMsg.mentions)
@@ -5010,8 +5125,10 @@ export class GroupChatServer {
         const handoffPolicy = typeof this.storage.getRoomAgentHandoffPolicy === 'function'
             ? this.storage.getRoomAgentHandoffPolicy(roomId)
             : resolveGroupChatAgentHandoffPolicy({}, process.env.HERMES_GROUP_CHAT_MAX_AGENT_MENTION_DEPTH)
-        const shouldRouteMentions = canRouteHumanMentions ||
-            (hasStructuredAgentTargets && shouldRouteGroupChatAgentHandoff(mentionDepth, handoffPolicy))
+        const budgetExceeded = typeof this.storage.isRoomTokenBudgetExceeded === 'function'
+            && this.storage.isRoomTokenBudgetExceeded(roomId)
+        const shouldRouteMentions = !budgetExceeded && (canRouteHumanMentions ||
+            (hasStructuredAgentTargets && shouldRouteGroupChatAgentHandoff(mentionDepth, handoffPolicy)))
 
         if (continuationAttemptId) {
             if (savedMsg.finish_reason === 'error') {
@@ -5024,7 +5141,17 @@ export class GroupChatServer {
             }
         }
 
-        if (canRouteHumanMentions && !hasStructuredAgentTargets && !(savedMsg.mentions || []).length) {
+        if (budgetExceeded && (canRouteHumanMentions || hasStructuredAgentTargets)) {
+            const room = this.storage.getRoom(roomId)
+            this.nsp.to(roomId).emit('room_budget_exceeded', {
+                roomId,
+                tokenBudgetUsed: Number(room?.tokenBudgetUsed || 0),
+                tokenBudgetLimit: Number(room?.tokenBudgetLimit || 0),
+                messageId: savedMsg.id,
+            })
+        }
+
+        if (!budgetExceeded && canRouteHumanMentions && !hasStructuredAgentTargets && !(savedMsg.mentions || []).length) {
             const routingMessageHash = hashGroupRoutingMessage(savedMsg)
             const authUserId = this.socketAuthUserIdMap?.get?.(socket.id)
             if (typeof this.storage.saveMessageRoutingContext === 'function' && this.messageRoutingService
@@ -5068,11 +5195,16 @@ export class GroupChatServer {
             isAgentReply
             && hasStructuredAgentTargets
             && trustedMetadata
-            && handoffPolicy.enabled
-            && !handoffPolicy.unlimited
-            && Number.isFinite(handoffPolicy.maxDepth)
-            && mentionDepth >= Number(handoffPolicy.maxDepth)
             && typeof this.storage.recordHandoffStop === 'function'
+            && (
+                budgetExceeded
+                || (
+                    handoffPolicy.enabled
+                    && !handoffPolicy.unlimited
+                    && Number.isFinite(handoffPolicy.maxDepth)
+                    && mentionDepth >= Number(handoffPolicy.maxDepth)
+                )
+            )
             ) {
                 this.storage.recordHandoffStop(
                     roomId,
@@ -5081,6 +5213,7 @@ export class GroupChatServer {
                     mentionDepth,
                     structuredAgentTargetId,
                     handoffPolicy,
+                    budgetExceeded ? 'budget_exceeded' : 'max_depth',
                 )
                 this.broadcastHandoffUpdate(
                     roomId,

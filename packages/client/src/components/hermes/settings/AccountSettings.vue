@@ -5,6 +5,8 @@ import { useAccountStore } from "@/stores/account";
 import { NButton, NInput, NModal, NForm, NFormItem, NPopconfirm, useMessage } from "naive-ui";
 import { useI18n } from "vue-i18n";
 import { changePassword, changeUsername, fetchLockedIps, unlockSpecificIp, unlockAllIps, updateMyAvatar, resetMyAvatar } from "@/api/studio/auth";
+import { rememberLoginTokens } from "@/api/client";
+import WebSessionsPanel from "@/components/auth/WebSessionsPanel.vue";
 import type { LockedIp } from "@/api/studio/auth";
 import ProfileAvatar from "@/components/hermes/profiles/ProfileAvatar.vue";
 import boring from "boring-avatars-vanilla";
@@ -140,7 +142,8 @@ async function handleChangePassword() {
   }
   loading.value = true;
   try {
-    await changePassword(currentPasswordForPwd.value, newPasswordVal.value);
+    const result = await changePassword(currentPasswordForPwd.value, newPasswordVal.value);
+    if (result?.token) rememberLoginTokens(result.token, result.refreshToken);
     showChangePasswordModal.value = false;
     currentPasswordForPwd.value = "";
     newPasswordVal.value = "";
@@ -274,6 +277,8 @@ onMounted(() => { loadLockedIps(); });
         </div>
       </div>
     </div>
+
+    <WebSessionsPanel />
 
     <!-- Locked IPs management -->
     <div class="locked-ips-section">

@@ -24,10 +24,11 @@ import BundleCreateModal from './BundleCreateModal.vue'
 import { BRIDGE_SESSION_COMMAND_DEFINITIONS } from '@/utils/hermes/bridge-session-commands'
 import { clampChatInputHeight, isMobileChatInputViewport } from '@/utils/chat-input-height'
 import { normalizeComposerVoiceTranscript, useComposerVoiceInput } from '@/composables/useComposerVoiceInput'
-import { useBrowserSpeechRecognition } from '@/composables/useBrowserSpeechRecognition'
 import { extractRepresentativeVideoFrames, isVideoFile } from '@/utils/video-frame-extraction'
 import ImagePreviewOverlay from './ImagePreviewOverlay.vue'
 import ScreenshotButton from './ScreenshotButton.vue'
+import RunUsageCard from './RunUsageCard.vue'
+import { formatRunCost, formatRunTokens, type RunUsageSummary } from '@/utils/run-usage'
 
 const chatStore = useChatStore()
 const appStore = useAppStore()
@@ -294,43 +295,6 @@ watch(
 const voiceInput = useComposerVoiceInput({
   insertTranscript: insertVoiceTranscriptIntoInput,
 })
-// Quick dictation: one-tap browser speech recognition that types straight
-// into the input box (user reviews/sends manually). Distinct from the
-// full VoiceDialogueControls flow — this is keyboard-replacement, not
-// a conversation. iOS Safari PWA exposes webkitSpeechRecognition.
-const dictation = useBrowserSpeechRecognition({
-  messages: {
-    unsupported: t('chat.voiceInput.browserSpeechUnsupported'),
-    failed: t('chat.voiceInput.browserSpeechFailed'),
-    failedWithReason: (reason: string) => t('chat.voiceInput.browserSpeechFailedWithReason', { error: reason }),
-  },
-})
-const dictationActive = computed(() => dictation.status.value === 'listening')
-let dictationBaseLength = 0
-function dictationText(): string {
-  return normalizeComposerVoiceTranscript([
-    dictation.transcript.value,
-    dictation.partialTranscript.value,
-  ].filter(Boolean).join(' '))
-}
-watch(() => dictationText(), (text) => {
-  if (!dictationActive.value) return
-  inputText.value = inputText.value.slice(0, dictationBaseLength) + text
-})
-async function toggleDictation() {
-  if (dictationActive.value) {
-    const finalText = await dictation.stop()
-    const suffix = normalizeComposerVoiceTranscript(finalText || dictationText())
-    inputText.value = inputText.value.slice(0, dictationBaseLength) + suffix
-    return
-  }
-  dictationBaseLength = inputText.value.length
-  try {
-    await dictation.start({ language: navigator.language || 'zh-CN', continuous: true })
-  } catch {
-    /* unsupported / denied — surfaced via dictation.error */
-  }
-}
 
 const CODING_AGENT_SLASH_COMMANDS = ['context', 'compact', 'usage', 'status']
 
@@ -719,6 +683,16 @@ watch(
 
 const canSend = computed(() => inputText.value.trim().length > 0 || attachments.value.length > 0)
 const sendButtonIsStop = computed(() => props.stopControl ? props.stopControl.active && (props.stopControl.pending || !props.stopControl.allowSend || !canSend.value) : !props.draft && chatStore.isStreaming && !canSend.value)
+const canAppendToActiveRun = computed(() => (
+  isBridgeSession.value
+  && !props.draft
+  && !props.stopControl
+  && chatStore.isStreaming
+  && !sendButtonIsStop.value
+  && inputText.value.trim().length > 0
+  && attachments.value.length === 0
+  && !inputText.value.trim().startsWith('/')
+))
 const stopPending = computed(() => props.stopControl ? props.stopControl.pending : chatStore.isAborting)
 
 function scrollCommandIntoView() {
@@ -992,6 +966,30 @@ const remainingTokens = computed(() => totalTokens.value == null ? null : Math.m
 const usagePercent = computed(() =>
   Math.min(((totalTokens.value ?? 0) / contextLength.value) * 100, 100),
 )
+const usagePercentRounded = computed(() => Math.round(usagePercent.value))
+
+const latestRunUsage = computed<RunUsageSummary | null>(() => {
+  if (props.draft || !composerSession.value) return null
+  const list = chatStore.messages
+  for (let i = list.length - 1; i >= 0; i--) {
+    const msg = list[i]
+    if (!msg.isStreaming && msg.runUsage) return msg.runUsage
+  }
+  return null
+})
+
+const latestRunSummaryText = computed(() => {
+  const usage = latestRunUsage.value
+  if (!usage) return ''
+  const parts: string[] = []
+  const runTokens = (usage.inputTokens ?? 0) + (usage.outputTokens ?? 0)
+  if (runTokens > 0) parts.push(`${formatRunTokens(runTokens)} tok`)
+  if (usage.costUsd != null) parts.push(formatRunCost(usage.costUsd))
+  if (!isMobileViewport.value && usage.tokensPerSecond != null) {
+    parts.push(`${usage.tokensPerSecond.toFixed(1)} tok/s`)
+  }
+  return parts.join(' · ')
+})
 
 function formatTokens(n: number | null): string {
   if (n == null) return '—'
@@ -1109,7 +1107,16 @@ function focusComposer() {
   nextTick(() => textareaRef.value?.focus())
 }
 
-defineExpose({ addFiles, focusComposer })
+function prefillText(text: string) {
+  if (!text) return
+  inputText.value = text
+  nextTick(() => {
+    autoSizeTextarea()
+    textareaRef.value?.focus()
+  })
+}
+
+defineExpose({ addFiles, focusComposer, prefillText })
 
 // --- Send ---
 
@@ -1117,6 +1124,18 @@ function handleStop() {
   if (!sendButtonIsStop.value || props.stopDisabled || stopPending.value) return
   if (props.stopControl) void props.stopControl.request()
   else chatStore.stopStreaming()
+}
+
+function handleAppend() {
+  if (!canAppendToActiveRun.value || props.sendDisabled || submitting.value) return
+  const text = inputText.value.trim()
+  if (!text) return
+  inputText.value = ''
+  slashActive.value = false
+  chatStore.appendToActiveRun(text)
+  nextTick(() => {
+    focusComposer()
+  })
 }
 
 async function handleSend() {
@@ -1336,31 +1355,55 @@ function openAttachmentPreview(attachment: Attachment) {
 
     <slot name="before-context-usage" />
     <div v-if="showContextUsage" class="context-usage-row">
-      <span class="context-info" :class="{ 'context-warning': showContextLimit && usagePercent > 80 }">
-        <template v-if="showSessionUsage">{{ t('chat.sessionUsage') }} </template>
-        {{ formatTokens(totalTokens) }}
-        <template v-if="showContextLimit">
-          /
-          <NTooltip trigger="hover" :disabled="isMobileViewport">
-            <template #trigger>
-              <span class="context-limit-editable" @click="handleEditContextLimit">
-                {{ formatTokens(contextLength) }}
-              </span>
-            </template>
-            <span>{{ t('chat.contextClickToEdit') }}</span>
-          </NTooltip>
-          · {{ t('chat.contextRemaining') }} {{ formatTokens(remainingTokens) }}
+      <NPopover
+        v-if="latestRunUsage && latestRunSummaryText && settingsStore.display.show_cost !== false"
+        trigger="click"
+        placement="top-start"
+        :style="{ maxWidth: 'min(680px, calc(100vw - 24px))' }"
+      >
+        <template #trigger>
+          <button
+            type="button"
+            class="context-run-summary"
+            :title="t('chat.runUsageDetails')"
+          >
+            <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <circle cx="12" cy="12" r="9" />
+              <path d="M12 7v5l3 2" />
+            </svg>
+            <span>{{ latestRunSummaryText }}</span>
+          </button>
         </template>
-      </span>
-      <div v-if="showContextLimit && totalTokens != null" class="context-bar">
-        <div
-          class="context-bar-fill"
-          :class="{
-            'context-bar-warn': usagePercent > 60 && usagePercent <= 80,
-            'context-bar-danger': usagePercent > 80,
-          }"
-          :style="{ width: `${usagePercent}%` }"
-        />
+        <div class="context-run-popover">
+          <RunUsageCard :usage="latestRunUsage" />
+        </div>
+      </NPopover>
+
+      <div class="context-usage-right">
+        <div v-if="showContextLimit && totalTokens != null && !isMobileViewport" class="context-bar">
+          <div
+            class="context-bar-fill"
+            :class="{
+              'context-bar-warn': usagePercent > 60 && usagePercent <= 80,
+              'context-bar-danger': usagePercent > 80,
+            }"
+            :style="{ width: `${usagePercent}%` }"
+          />
+        </div>
+        <span class="context-info" :class="{ 'context-warning': showContextLimit && usagePercent > 80 }">
+          <template v-if="showSessionUsage">{{ t('chat.sessionUsage') }} {{ formatTokens(totalTokens) }}</template>
+          <template v-else-if="showContextLimit">
+            <NTooltip trigger="hover" :disabled="isMobileViewport">
+              <template #trigger>
+                <span class="context-limit-editable" @click="handleEditContextLimit">
+                  {{ isMobileViewport ? `ctx ${usagePercentRounded}%` : `${t('chat.contextShort')} ${usagePercentRounded}%` }}
+                </span>
+              </template>
+              <span>{{ formatTokens(totalTokens) }} / {{ formatTokens(contextLength) }} · {{ t('chat.contextRemaining') }} {{ formatTokens(remainingTokens) }} · {{ t('chat.contextClickToEdit') }}</span>
+            </NTooltip>
+          </template>
+          <template v-else>{{ formatTokens(totalTokens) }}</template>
+        </span>
       </div>
     </div>
 
@@ -1623,25 +1666,6 @@ function openAttachmentPreview(attachment: Attachment) {
 
         </div>
         <div class="input-actions">
-          <NTooltip trigger="hover" placement="top">
-            <template #trigger>
-              <button
-                class="dictation-button"
-                :class="{ active: dictationActive }"
-                type="button"
-                :aria-label="t('chat.voiceInput.startCapture')"
-                :title="t('chat.voiceInput.startCapture')"
-                @click="toggleDictation"
-              >
-                <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                  <rect x="9" y="2" width="6" height="12" rx="3" />
-                  <path d="M5 10v1a7 7 0 0 0 14 0v-1" />
-                  <path d="M12 18v4" />
-                </svg>
-              </button>
-            </template>
-            {{ t('chat.voiceInput.startCapture') }}
-          </NTooltip>
           <VoiceDialogueControls
             :status="voiceInput.dialogue.status.value"
             :transcript="voiceInput.transcript.value"
@@ -1651,6 +1675,21 @@ function openAttachmentPreview(attachment: Attachment) {
             :on-stop="voiceInput.stop"
             :on-cancel="voiceInput.cancel"
           />
+          <NTooltip v-if="canAppendToActiveRun" trigger="hover">
+            <template #trigger>
+              <NButton
+                size="small"
+                secondary
+                round
+                class="append-button"
+                :disabled="sendDisabled || submitting"
+                @click="handleAppend"
+              >
+                {{ t('chat.appendMessage') }}
+              </NButton>
+            </template>
+            {{ t('chat.appendQueuedMessage') }}
+          </NTooltip>
           <NButton
             size="medium"
             type="primary"
@@ -2153,8 +2192,8 @@ function openAttachmentPreview(attachment: Attachment) {
 .context-usage-row {
   display: flex;
   align-items: center;
-  justify-content: flex-start;
-  gap: calc(7px * var(--spacing-scale, 1));
+  justify-content: space-between;
+  gap: calc(8px * var(--spacing-scale, 1));
   position: relative;
   width: 100%;
   min-width: 0;
@@ -2171,6 +2210,49 @@ function openAttachmentPreview(attachment: Attachment) {
   .dark & {
     background-color: var(--theme-content-bg, $bg-main-surface);
   }
+}
+
+.context-run-summary {
+  display: inline-flex;
+  align-items: center;
+  gap: calc(5px * var(--spacing-scale, 1));
+  padding: 1px calc(6px * var(--spacing-scale, 1));
+  margin-inline-start: calc(-6px * var(--spacing-scale, 1));
+  border: none;
+  border-radius: $radius-sm;
+  background: transparent;
+  color: $text-muted;
+  font: inherit;
+  font-size: calc(var(--font-size-base, 14px) * 11 / 14);
+  font-variant-numeric: tabular-nums;
+  cursor: pointer;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  transition: background-color $transition-fast, color $transition-fast;
+
+  &:hover,
+  &:focus-visible {
+    outline: none;
+    background: rgba(var(--text-primary-rgb), 0.06);
+    color: $text-primary;
+  }
+}
+
+.context-run-popover {
+  min-width: min(520px, calc(100vw - 48px));
+
+  :deep(.run-usage-card) {
+    margin-top: 0;
+  }
+}
+
+.context-usage-right {
+  display: inline-flex;
+  align-items: center;
+  gap: calc(7px * var(--spacing-scale, 1));
+  margin-inline-start: auto;
+  flex-shrink: 0;
 }
 
 .context-usage-row + .input-wrapper {
@@ -2294,13 +2376,35 @@ function openAttachmentPreview(attachment: Attachment) {
   }
 
   .input-model-button {
-    min-width: 35px;
-    max-width: 35px;
-    padding: 0 calc(4px * var(--spacing-scale, 1)) 0 calc(6px * var(--spacing-scale, 1));
+    flex: 0 1 auto;
+    min-width: 0;
+    max-width: min(148px, 40vw);
+    padding: 0 calc(6px * var(--spacing-scale, 1));
+    font-size: calc(var(--font-size-base, 14px) * 12 / 14);
+
+    :deep(.n-button__content) {
+      gap: calc(3px * var(--spacing-scale, 1));
+      min-width: 0;
+      max-width: 100%;
+    }
+
+    :deep(.n-button__icon) {
+      margin-inline-end: 2px;
+      flex-shrink: 0;
+    }
+
+    .toolbar-chevron {
+      flex-shrink: 0;
+    }
   }
 
   .input-model-label {
-    display: none;
+    display: inline-block;
+    max-width: 100%;
+    min-width: 0;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
   }
 
   .input-settings-button {
@@ -2465,16 +2569,16 @@ function openAttachmentPreview(attachment: Attachment) {
   min-height: 150px;
   background-color: var(--theme-card-bg, $bg-card);
   border: var(--border-width, 1px) solid var(--input-border-color);
-  border-radius: $radius-md;
+  border-radius: $radius-lg;
   padding: calc(12px * var(--spacing-scale, 1)) calc(10px * var(--spacing-scale, 1)) calc(8px * var(--spacing-scale, 1));
   position: relative;
   cursor: text;
-  box-shadow: 0 8px 28px rgba(0, 0, 0, 0.08);
+  box-shadow: 0 10px 28px rgba(var(--text-primary-rgb), 0.05);
   transition: border-color $transition-fast, box-shadow $transition-fast;
 
   &:focus-within {
     border-color: var(--input-border-focus-color);
-    box-shadow: 0 10px 32px rgba(0, 0, 0, 0.11);
+    box-shadow: 0 0 0 3px rgba(var(--accent-primary-rgb), 0.16);
   }
 
   &:hover:not(:focus-within) {
@@ -2488,7 +2592,7 @@ function openAttachmentPreview(attachment: Attachment) {
 
   .dark & {
     background-color: var(--theme-content-bg, $bg-main-surface);
-    box-shadow: 0 8px 28px rgba(0, 0, 0, 0.32);
+    box-shadow: 0 12px 32px rgba(var(--bg-primary-rgb), 0.55);
   }
 }
 
@@ -2578,35 +2682,6 @@ function openAttachmentPreview(attachment: Attachment) {
     color: $text-primary;
     background: rgba(var(--text-primary-rgb), 0.08);
   }
-}
-
-.dictation-button {
-  display: inline-flex;
-  align-items: center;
-  justify-content: center;
-  width: 34px;
-  height: 34px;
-  border: none;
-  border-radius: 50%;
-  background: transparent;
-  color: inherit;
-  opacity: 0.65;
-  cursor: pointer;
-}
-
-.dictation-button:hover {
-  opacity: 1;
-}
-
-.dictation-button.active {
-  opacity: 1;
-  color: #ef4444;
-  animation: dictation-pulse 1.2s ease-in-out infinite;
-}
-
-@keyframes dictation-pulse {
-  0%, 100% { transform: scale(1); }
-  50% { transform: scale(1.12); }
 }
 
 .input-actions {

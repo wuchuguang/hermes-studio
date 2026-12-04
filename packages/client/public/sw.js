@@ -7,7 +7,10 @@
 //  - assets/* (带 hash): cache-first (immutable, 永不重验)
 //  - fonts|coding-agents|icons|logo.png: stale-while-revalidate (7天, 后台刷新)
 //  - 其余非 /api 导航: 放行网络 (WebSocket/SSE 不经过 fetch handler)
-const VERSION = 'ekko-shell-v3'
+const VERSION = 'ekko-shell-v4'
+// 公网隧道（手机 → hermes.aiwzd.vip）经常超过 500ms。超时回旧壳后，
+// 旧壳引用的 hash 资源已被新部署删除，Safari 会报 Importing a module script failed。
+const NAV_NETWORK_TIMEOUT_MS = 8000
 const SHELL_CACHE = VERSION + '-shell'
 const STATIC_CACHE = VERSION + '-static'
 // Startup reads served stale-while-revalidate so cold PWA launches paint
@@ -67,9 +70,18 @@ self.addEventListener('activate', (event) => {
     if (self.registration.navigationPreload) {
       try { await self.registration.navigationPreload.disable() } catch {}
     }
+    // install 阶段的 cache.add 仍会被旧 Service Worker 拦截，可能把旧 index 写进新缓存。
+    // 激活时清掉壳缓存，这次导航没有旧壳可回，只能等网络上的新页面。
     const keys = await caches.keys()
-    await Promise.all(keys.filter((k) => k !== SHELL_CACHE && k !== STATIC_CACHE).map((k) => caches.delete(k)))
+    await Promise.all(keys.filter((k) => k !== STATIC_CACHE).map((k) => caches.delete(k)))
     await self.clients.claim()
+    // 新壳接管后把已打开的页面拉回当前地址。手机上卡在旧壳的那一页会因此再请求一次，
+    // 此时旧缓存已删，导航会走网络拿到新 index。
+    const windows = await self.clients.matchAll({ type: 'window', includeUncontrolled: true })
+    for (const client of windows) {
+      if (typeof client.navigate !== 'function') continue
+      try { await client.navigate(client.url) } catch { /* 浏览器不支持或页面已关闭 */ }
+    }
   })())
 })
 
@@ -111,7 +123,16 @@ async function cacheFirst(request, cacheName) {
   const cached = await cache.match(request)
   if (cached) return cached
   const fresh = await fetch(request)
-  if (fresh && fresh.ok) cache.put(request, fresh.clone())
+  if (fresh && fresh.ok) {
+    cache.put(request, fresh.clone())
+    return fresh
+  }
+  if (fresh && fresh.status === 404) {
+    const windows = await self.clients.matchAll({ type: 'window' })
+    for (const client of windows) {
+      client.postMessage({ type: 'ekko:asset-missing', url: request.url })
+    }
+  }
   return fresh
 }
 
@@ -171,7 +192,7 @@ self.addEventListener('fetch', (event) => {
   // 新壳不同则通知页面提示刷新 —— 曾用纯 staleWhileRevalidate 秒回旧壳, 新部署删了旧 hash 资产后
   // 首开必白屏 MIME 错误, 所以保留 network-first 语义, 只给慢网络加上限。
   if (request.mode === 'navigate') {
-    event.respondWith(networkFirst(request, SHELL_CACHE))
+    event.respondWith(networkFirst(request, SHELL_CACHE, NAV_NETWORK_TIMEOUT_MS))
     return
   }
 
@@ -186,6 +207,6 @@ self.addEventListener('fetch', (event) => {
   }
 
   if (url.pathname === '/boot.js' || url.pathname === '/manifest.webmanifest') {
-    event.respondWith(networkFirst(request, SHELL_CACHE))
+    event.respondWith(networkFirst(request, SHELL_CACHE, NAV_NETWORK_TIMEOUT_MS))
   }
 })

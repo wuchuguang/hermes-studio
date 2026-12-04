@@ -7,6 +7,7 @@ import type { AvailableModelGroup } from '@/api/hermes/system'
 import type { CodingAgentId, ChatCodingAgentId } from '@/api/coding-agents'
 import type { StudioAgent } from '@/api/studio/agents'
 import { AGENT_OPTIONS, syncPluginAgentOptions } from '@/utils/agent-options'
+import { filterVisibleAgentOptions, loadHiddenChatAgents, singleSelectableAgent } from '@/utils/hidden-chat-agents'
 import { isGlobalOnlyCodingAgent, agentSupportsSurface, agentMetadata } from '@/utils/agent-catalog'
 import { canScopedCodingAgentUseProvider } from '@/utils/codingAgentProviders'
 import { agentReasoningEffortOptions, agentReasoningEffortValue, modelReasoningEfforts } from '@/utils/model-reasoning-effort'
@@ -41,8 +42,13 @@ const dirty = computed(() => JSON.stringify(draft.value) !== JSON.stringify(prop
 watch(() => JSON.stringify(props.agents || []), value => { draft.value = JSON.parse(value); editingId.value = null }, { immediate: true })
 watch(() => props.saving, (saving, wasSaving) => { if (wasSaving && !saving && !props.saveError && !dirty.value) editingId.value = null })
 const profiles = computed(() => resourceProfiles.value.map(value => ({ label: value, value })))
-const agentOptions = computed(() => AGENT_OPTIONS.filter(option => agentSupportsSurface(option.value, 'chat')).map(option => ({ ...option, value: option.value === 'ekko-agent' ? 'ekko' : option.value,
+const agentOptions = computed(() => filterVisibleAgentOptions(AGENT_OPTIONS.filter(option => agentSupportsSurface(option.value, 'chat'))).map(option => ({ ...option, value: option.value === 'ekko-agent' ? 'ekko' : option.value,
   disabled: !installed.value.includes(option.value === 'ekko-agent' ? 'ekko' : option.value) || (!nativeAllowed.value && !option.value.startsWith('plugin:') && isGlobalOnlyCodingAgent(option.value)) })))
+watch([agentOptions, editingAgent], ([options, agent]) => {
+  if (!agent) return
+  const onlyRuntime = singleSelectableAgent(options)
+  if (onlyRuntime && agent.selection.runtime !== onlyRuntime) changeRuntime(agent, onlyRuntime)
+}, { immediate: true })
 const valid = computed(() => draft.value.every(agent => agent.name.trim() && agent.description.trim() && agent.selection.runtime && agent.selection.profile
   && (agent.selection.mode === 'global' || (agent.selection.provider && agent.selection.model))))
 function groupsFor(agent: PersonAgentPreset) {
@@ -69,7 +75,9 @@ function changeRuntime(agent: PersonAgentPreset, runtime: string) {
 }
 function add() {
   editingId.value = clientUuid()
-  draft.value.push({ id: editingId.value, name: '', description: '', selection: { runtime: '', mode: 'scoped',
+  const onlyRuntime = singleSelectableAgent(agentOptions.value) || ''
+  draft.value.push({ id: editingId.value, name: '', description: '', selection: { runtime: onlyRuntime,
+    mode: onlyRuntime && isGlobalOnlyCodingAgent(onlyRuntime) ? 'global' : 'scoped',
     profile: profiles.value[0]?.value || '', provider: '', model: '', reasoningEffort: '' } })
 }
 function cancelEdit() {
@@ -96,6 +104,7 @@ onMounted(async () => {
     const [models, capabilities] = await Promise.all([
       personRequest<{ groups: Array<AvailableModelGroup & { profile: string }>; profiles?: string[] }>('/agent-models'),
       personRequest<{ agents: Array<{ runtime: string; installed: boolean; descriptor?: Omit<StudioAgent, 'status'> }>; native_allowed: boolean }>('/capabilities'),
+      loadHiddenChatAgents().catch(() => {}),
     ])
     syncPluginAgentOptions(capabilities.agents.flatMap(agent => agent.descriptor ? [{ ...agent.descriptor, status: { installed: agent.installed, version: '' } }] : []))
     groups.value = models.groups

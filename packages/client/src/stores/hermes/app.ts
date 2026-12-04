@@ -14,6 +14,7 @@ import {
   type ModelVisibilityRule,
 } from '@/api/hermes/system'
 import { checkHealth, triggerUpdate } from '@/api/studio/system'
+import { startClientUpdate, startServerUpdate } from '@/composables/useClientBuildRefresh'
 import { hasApiKey } from '@/api/client'
 import { clampSidebarWidth, SESSION_SIDEBAR_DEFAULT_WIDTH, SESSION_SIDEBAR_MAX_WIDTH, SIDEBAR_DEFAULT_WIDTH } from '@/utils/sidebar-width'
 
@@ -73,12 +74,16 @@ export const useAppStore = defineStore('app', () => {
   async function doUpdate(): Promise<boolean> {
     updating.value = true
     try {
-      const res = await triggerUpdate()
-      if (res.success) {
+      const ok = await startServerUpdate({
+        targetVersion: latestVersion.value || undefined,
+        triggerUpdateFn: triggerUpdate,
+        checkHealthFn: checkHealth,
+      })
+      if (ok) {
         updateAvailable.value = false
         await checkConnection()
       }
-      return res.success
+      return ok
     } catch (err) {
       console.error('Failed to update Hermes Web UI:', err)
       return false
@@ -331,9 +336,9 @@ export const useAppStore = defineStore('app', () => {
   }
 
   function reloadClient() {
-    const url = new URL(window.location.href)
-    url.searchParams.set('__hwui_reload', Date.now().toString())
-    window.location.replace(url.toString())
+    void startClientUpdate({
+      targetVersion: serverVersion.value || undefined,
+    })
   }
 
   function toggleSidebar() {

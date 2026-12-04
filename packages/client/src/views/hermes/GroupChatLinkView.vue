@@ -6,6 +6,7 @@ import { deploymentUrl } from '@/utils/deployment-url'
 import { agentReasoningEffortOptions as reasoningOptions, agentReasoningEffortValue as reasoningValue, modelReasoningEfforts } from '@/utils/model-reasoning-effort'
 import PageLoading from '@/components/common/PageLoading.vue'
 import { GROUP_AGENT_OPTIONS } from "@/utils/agent-options"
+import { filterVisibleAgentOptions, loadHiddenChatAgents, singleSelectableAgent } from "@/utils/hidden-chat-agents"
 import { computed, onMounted, onUnmounted, ref, watch } from 'vue'
 import { useI18n } from 'vue-i18n'
 import { useRoute } from 'vue-router'
@@ -107,7 +108,9 @@ const hasServerHandoff = computed(() => (
   && !!handoffPairingTicket.value
 ))
 const groupAgentTypeDefinitions = GROUP_AGENT_OPTIONS
-const groupAgentTypeOptions = computed(() => groupAgentTypeDefinitions.filter(option => agentSupportsSurface(option.value, 'group-chat')).map((option) => {
+const groupAgentTypeOptions = computed(() => filterVisibleAgentOptions(groupAgentTypeDefinitions.filter(option =>
+  agentSupportsSurface(option.value, 'group-chat')
+)).map((option) => {
   const disabled = !isAgentStatusAvailable(agentStatusSnapshot.value, option.value)
   return {
     ...option,
@@ -116,8 +119,18 @@ const groupAgentTypeOptions = computed(() => groupAgentTypeDefinitions.filter(op
   }
 }))
 const firstAvailableGroupAgentType = computed<GroupAgentType | null>(() =>
-  groupAgentTypeOptions.value.find(option => !option.disabled)?.value || null,
+  singleSelectableAgent(groupAgentTypeOptions.value) || groupAgentTypeOptions.value.find(option => !option.disabled)?.value || null,
 )
+watch(groupAgentTypeOptions, (options) => {
+  const onlyAgent = singleSelectableAgent(options)
+  if (onlyAgent && selectedAgentType.value !== onlyAgent) {
+    handleAgentTypeChange(onlyAgent)
+    return
+  }
+  if (!editingMode.value && !options.some(option => !option.disabled && option.value === selectedAgentType.value) && firstAvailableGroupAgentType.value) {
+    handleAgentTypeChange(firstAvailableGroupAgentType.value)
+  }
+})
 const profileOptions = computed(() => profileAgents.value.map(agent => ({
   label: agent.profile,
   value: agent.profile,
@@ -583,6 +596,7 @@ onMounted(async () => {
       profilesStore.fetchProfiles(),
       appStore.loadModels(),
       fetchAgentStatusSnapshot(),
+      loadHiddenChatAgents().catch(() => {}),
     ])
     profileAgents.value = localAgents.agents
     connections.value = localConnections.connections

@@ -19,6 +19,7 @@ import {
 import { syncPluginAgentOptions } from '@/utils/agent-options'
 import { chatSessionAgentAvatar } from '@/utils/chat-agent-avatar'
 import AgentManagerCard from '@/components/coding-agents/AgentManagerCard.vue'
+import ChatAgentVisibilitySwitch from '@/components/coding-agents/ChatAgentVisibilitySwitch.vue'
 import type { AgentAccountSummary, AgentFilterMode, AgentQuotaSummary } from '@/components/coding-agents/agent-manager-types'
 
 const CodingAgentLoginModal = defineAsyncComponent(() => import('@/components/coding-agents/CodingAgentLoginModal.vue'))
@@ -479,6 +480,9 @@ onBeforeUnmount(() => {
           </span>
         </template>
 
+        <template v-if="agent.status.installed" #controls>
+          <ChatAgentVisibilitySwitch :agent-id="agent.id" />
+        </template>
         <template #actions>
           <template v-if="agent.status.installed">
             <NButton

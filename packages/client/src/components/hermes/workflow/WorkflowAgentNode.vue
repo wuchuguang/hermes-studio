@@ -28,6 +28,24 @@ const attachmentInputRef = ref<HTMLInputElement | null>(null)
 const uploadingAttachments = ref(false)
 const previewPath = ref('')
 const previewVisible = ref(false)
+const advancedExpanded = ref(false)
+
+const advancedBadges = computed(() => {
+  const badges: string[] = []
+  if (props.data.approvalRequired === true) {
+    badges.push(t('workflow.node.approvalRequired'))
+  }
+  if (props.data.orchestration?.join === 'any') {
+    badges.push(t('workflow.node.joinAny'))
+  }
+  if (!props.data.pluginAction && props.data.skills.length > 0) {
+    badges.push(t('workflow.node.skillsCount', { count: props.data.skills.length }))
+  }
+  if (!props.data.pluginAction && props.data.images.length > 0) {
+    badges.push(t('workflow.node.attachmentsCount', { count: props.data.images.length }))
+  }
+  return badges
+})
 
 const statusClass = computed(() => `status-${props.data.status}`)
 const statusLabel = computed(() => t(`workflow.status.${props.data.status}`))
@@ -166,19 +184,46 @@ async function uploadImages(files: File[]) {
     <Handle id="top" type="source" :position="Position.Top" class="workflow-handle top-handle" />
 
     <div class="node-header">
-      <NTooltip v-if="statusTip" trigger="hover" placement="top">
-        <template #trigger>
-          <span class="node-status-with-tip">
-            <span class="node-status-dot" />
-            <span class="node-status-label">{{ statusLabel }}</span>
-          </span>
-        </template>
-        <span class="node-status-tip">{{ statusTip }}</span>
-      </NTooltip>
-      <span v-else class="node-status-with-tip">
-        <span class="node-status-dot" />
-        <span class="node-status-label">{{ statusLabel }}</span>
-      </span>
+      <div class="node-header-top">
+        <NTooltip v-if="statusTip" trigger="hover" placement="top">
+          <template #trigger>
+            <span class="node-status-pill">
+              <span class="node-status-dot" />
+              <span class="node-status-label">{{ statusLabel }}</span>
+            </span>
+          </template>
+          <span class="node-status-tip">{{ statusTip }}</span>
+        </NTooltip>
+        <span v-else class="node-status-pill">
+          <span class="node-status-dot" />
+          <span class="node-status-label">{{ statusLabel }}</span>
+        </span>
+        <span v-if="!data.readonly" class="node-drag-grip" aria-hidden="true">
+          <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor">
+            <circle cx="9" cy="6" r="1.6" />
+            <circle cx="15" cy="6" r="1.6" />
+            <circle cx="9" cy="12" r="1.6" />
+            <circle cx="15" cy="12" r="1.6" />
+            <circle cx="9" cy="18" r="1.6" />
+            <circle cx="15" cy="18" r="1.6" />
+          </svg>
+        </span>
+      </div>
+      <NInput
+        class="node-title-input nodrag nopan"
+        :value="data.title"
+        size="small"
+        :disabled="data.readonly"
+        :placeholder="t('workflow.node.title')"
+        @update:value="value => updateField('title', value)"
+        @click="handleControlEvent"
+        @pointerdown="handleControlEvent"
+        @pointerup="handleControlEvent"
+        @mousedown="handleControlEvent"
+        @mouseup="handleControlEvent"
+        @touchstart="handleControlEvent"
+        @touchend="handleControlEvent"
+      />
     </div>
 
     <div
@@ -191,13 +236,6 @@ async function uploadImages(files: File[]) {
       @touchstart="handleControlEvent"
       @touchend="handleControlEvent"
     >
-      <NInput
-        :value="data.title"
-        size="small"
-        :disabled="data.readonly"
-        :placeholder="t('workflow.node.title')"
-        @update:value="value => updateField('title', value)"
-      />
       <NSelect v-if="pluginActions.length || data.pluginAction" :value="data.pluginAction || null" :options="pluginActions" :placeholder="t('studioPlugins.action')" :aria-label="t('studioPlugins.action')" data-testid="workflow-plugin-action" :disabled="data.readonly" clearable size="small" @update:value="updateField('pluginAction', $event || undefined)" />
       <NInput v-if="data.pluginAction" :value="data.pluginInput || '{}'" type="textarea" :placeholder="t('studioPlugins.arguments')" :disabled="data.readonly" @update:value="updateField('pluginInput', $event)" />
       <template v-if="!data.pluginAction">
@@ -240,157 +278,195 @@ async function uploadImages(files: File[]) {
         :placeholder="t('workflow.node.apiMode')"
         @update:value="value => updateField('apiMode', value as CodingAgentApiMode)"
       />
-      <div class="node-field-row">
-        <span class="node-field-label-row">{{ t('chat.reasoningEffort.tooltip') }}</span>
-        <NSelect
-          v-if="usesScopedModel"
-          :value="reasoningEffortValue"
-          :options="reasoningEffortOptions"
-          size="small"
-          :disabled="data.readonly"
-          :aria-label="t('chat.reasoningEffort.tooltip')"
-          :placeholder="t('chat.reasoningEffort.tooltip')"
-          @update:value="value => updateField('reasoningEffort', value as string)"
-        />
-        <NativeCodingAgentModelFields v-else :key="data.agent" :agent="data.agent as CodingAgentId" :profile="data.profile"
-          field="reasoning-effort" :model="data.model" :reasoning-effort="data.reasoningEffort === 'default' ? '' : data.reasoningEffort"
-          :disabled="data.readonly" @change="selection => data.onUpdate(id, { ...selection, reasoningEffort: selection.reasoningEffort || 'default' })" />
-      </div>
       </template>
-      <div class="node-field-row">
-        <span class="node-field-label-row">
-          <span>{{ t('workflow.node.join') }}</span>
-          <WorkflowFieldHelp
-            :text="data.orchestration?.join === 'any' ? t('workflow.node.joinAnyHelp') : t('workflow.node.joinAllHelp')"
-            test-id="workflow-node-join-help"
-          />
-        </span>
-        <NSelect
-          :value="data.orchestration?.join || 'all'"
-          :options="[{ label: t('workflow.node.joinAll'), value: 'all' }, { label: t('workflow.node.joinAny'), value: 'any' }]"
+
+      <div class="node-prompt">
+        <span class="node-field-label-row">{{ t('workflow.node.input') }}</span>
+        <NInput
+          class="node-prompt-input"
+          :value="data.input"
+          type="textarea"
           size="small"
+          :resizable="false"
           :disabled="data.readonly"
-          @update:value="value => updateField('orchestration', { join: value as 'all' | 'any' })"
+          :input-props="{ style: { height: '100%', resize: 'none' } }"
+          :placeholder="t('workflow.node.promptPlaceholder')"
+          @update:value="value => updateField('input', value)"
         />
       </div>
-      <label class="node-toggle-row">
-        <span>{{ t('workflow.node.approvalRequired') }}</span>
-        <NSwitch
-          :value="data.approvalRequired === true"
-          size="small"
-          :disabled="data.readonly"
-          @update:value="value => updateField('approvalRequired', value)"
-        />
-      </label>
-      <NSelect
-        v-if="!data.pluginAction"
-        :value="data.skills"
-        :options="data.skillOptions"
-        :loading="data.skillsLoading"
-        multiple
-        tag
-        filterable
-        size="small"
-        :disabled="data.readonly"
-        :placeholder="t('workflow.node.skillsPlaceholder')"
-        @update:value="value => updateField('skills', value as string[])"
-      />
-      <NInput
-        class="node-prompt-input"
-        :value="data.input"
-        type="textarea"
-        size="small"
-        :resizable="false"
-        :disabled="data.readonly"
-        :input-props="{ style: { height: '100%', resize: 'none' } }"
-        :placeholder="t('workflow.node.promptPlaceholder')"
-        @update:value="value => updateField('input', value)"
-      />
-      <div v-if="!data.pluginAction" class="node-images">
-        <input
-          ref="attachmentInputRef"
-          class="image-upload-input"
-          type="file"
-          multiple
-          @change="handleImageInputChange"
+
+      <div class="node-advanced">
+        <button
+          type="button"
+          class="node-advanced-toggle"
+          :aria-expanded="advancedExpanded"
+          @click.stop="advancedExpanded = !advancedExpanded"
         >
-        <div v-if="imageAttachments.length > 0" class="image-preview-grid">
-          <div
-            v-for="image in imageAttachments"
-            :key="image"
-            class="image-preview"
-            :title="image"
-            role="button"
-            tabindex="0"
-            @click.stop="openPreview(image)"
-            @keydown.enter.stop.prevent="openPreview(image)"
-            @keydown.space.stop.prevent="openPreview(image)"
-          >
-            <img :src="imageUrl(image)" :alt="imageName(image)">
+          <span class="node-advanced-toggle-main">
+            <svg
+              class="node-advanced-chevron"
+              :class="{ expanded: advancedExpanded }"
+              width="12"
+              height="12"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="2"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+              aria-hidden="true"
+            >
+              <path d="m9 18 6-6-6-6" />
+            </svg>
+            <span>{{ t('workflow.node.advancedSettings') }}</span>
+          </span>
+          <span v-if="!advancedExpanded && advancedBadges.length" class="node-advanced-badges">
+            <span v-for="badge in advancedBadges" :key="badge" class="node-advanced-badge">{{ badge }}</span>
+          </span>
+        </button>
+
+        <div v-show="advancedExpanded" class="node-advanced-body">
+          <div v-if="!data.pluginAction" class="node-field-row">
+            <span class="node-field-label-row">{{ t('chat.reasoningEffort.tooltip') }}</span>
+            <NSelect
+              v-if="usesScopedModel"
+              :value="reasoningEffortValue"
+              :options="reasoningEffortOptions"
+              size="small"
+              :disabled="data.readonly"
+              :aria-label="t('chat.reasoningEffort.tooltip')"
+              :placeholder="t('chat.reasoningEffort.tooltip')"
+              @update:value="value => updateField('reasoningEffort', value as string)"
+            />
+            <NativeCodingAgentModelFields v-else :key="data.agent" :agent="data.agent as CodingAgentId" :profile="data.profile"
+              field="reasoning-effort" :model="data.model" :reasoning-effort="data.reasoningEffort === 'default' ? '' : data.reasoningEffort"
+              :disabled="data.readonly" @change="selection => data.onUpdate(id, { ...selection, reasoningEffort: selection.reasoningEffort || 'default' })" />
+          </div>
+          <div class="node-field-row">
+            <span class="node-field-label-row">
+              <span>{{ t('workflow.node.join') }}</span>
+              <WorkflowFieldHelp
+                :text="data.orchestration?.join === 'any' ? t('workflow.node.joinAnyHelp') : t('workflow.node.joinAllHelp')"
+                test-id="workflow-node-join-help"
+              />
+            </span>
+            <NSelect
+              :value="data.orchestration?.join || 'all'"
+              :options="[{ label: t('workflow.node.joinAll'), value: 'all' }, { label: t('workflow.node.joinAny'), value: 'any' }]"
+              size="small"
+              :disabled="data.readonly"
+              @update:value="value => updateField('orchestration', { join: value as 'all' | 'any' })"
+            />
+          </div>
+          <label class="node-toggle-row">
+            <span>{{ t('workflow.node.approvalRequired') }}</span>
+            <NSwitch
+              :value="data.approvalRequired === true"
+              size="small"
+              :disabled="data.readonly"
+              @update:value="value => updateField('approvalRequired', value)"
+            />
+          </label>
+          <NSelect
+            v-if="!data.pluginAction"
+            :value="data.skills"
+            :options="data.skillOptions"
+            :loading="data.skillsLoading"
+            multiple
+            tag
+            filterable
+            size="small"
+            :disabled="data.readonly"
+            :placeholder="t('workflow.node.skillsPlaceholder')"
+            @update:value="value => updateField('skills', value as string[])"
+          />
+          <div v-if="!data.pluginAction" class="node-images">
+            <input
+              ref="attachmentInputRef"
+              class="image-upload-input"
+              type="file"
+              multiple
+              @change="handleImageInputChange"
+            >
+            <div v-if="imageAttachments.length > 0" class="image-preview-grid">
+              <div
+                v-for="image in imageAttachments"
+                :key="image"
+                class="image-preview"
+                :title="image"
+                role="button"
+                tabindex="0"
+                @click.stop="openPreview(image)"
+                @keydown.enter.stop.prevent="openPreview(image)"
+                @keydown.space.stop.prevent="openPreview(image)"
+              >
+                <img :src="imageUrl(image)" :alt="imageName(image)">
+                <button
+                  v-if="!data.readonly"
+                  class="image-remove"
+                  type="button"
+                  :aria-label="t('common.delete')"
+                  @pointerdown.stop
+                  @pointerup.stop
+                  @mousedown.stop
+                  @mouseup.stop
+                  @click.stop.prevent="removeImage(image)"
+                >
+                  <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                    <line x1="18" y1="6" x2="6" y2="18" />
+                    <line x1="6" y1="6" x2="18" y2="18" />
+                  </svg>
+                </button>
+              </div>
+            </div>
+            <div v-if="fileAttachments.length > 0" class="file-paths">
+              <a
+                v-for="file in fileAttachments"
+                :key="file"
+                class="file-path"
+                :title="file"
+                :href="imageUrl(file)"
+                target="_blank"
+                rel="noopener noreferrer"
+                @click.stop
+              >
+                <svg class="file-icon" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true">
+                  <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" />
+                  <polyline points="14 2 14 8 20 8" />
+                </svg>
+                <span class="file-name">{{ imageName(file) }}</span>
+                <button
+                  v-if="!data.readonly"
+                  class="file-remove"
+                  type="button"
+                  :aria-label="t('common.delete')"
+                  @click.stop.prevent="removeImage(file)"
+                >
+                  <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
+                    <line x1="18" y1="6" x2="6" y2="18" />
+                    <line x1="6" y1="6" x2="18" y2="18" />
+                  </svg>
+                </button>
+              </a>
+            </div>
             <button
               v-if="!data.readonly"
-              class="image-remove"
+              class="image-upload-trigger"
               type="button"
-              :aria-label="t('common.delete')"
+              :disabled="uploadingAttachments"
+              :aria-label="t('workflow.node.uploadImages')"
+              @click.stop.prevent="openImagePicker"
               @pointerdown.stop
               @pointerup.stop
-              @mousedown.stop
-              @mouseup.stop
-              @click.stop.prevent="removeImage(image)"
             >
-              <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-                <line x1="18" y1="6" x2="6" y2="18" />
-                <line x1="6" y1="6" x2="18" y2="18" />
+              <svg v-if="!uploadingAttachments" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M12 5v14" />
+                <path d="M5 12h14" />
               </svg>
+              <span v-else class="image-upload-loading" aria-hidden="true" />
             </button>
           </div>
         </div>
-        <div v-if="fileAttachments.length > 0" class="file-paths">
-          <a
-            v-for="file in fileAttachments"
-            :key="file"
-            class="file-path"
-            :title="file"
-            :href="imageUrl(file)"
-            target="_blank"
-            rel="noopener noreferrer"
-            @click.stop
-          >
-            <svg class="file-icon" width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" aria-hidden="true">
-              <path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z" />
-              <polyline points="14 2 14 8 20 8" />
-            </svg>
-            <span class="file-name">{{ imageName(file) }}</span>
-            <button
-              v-if="!data.readonly"
-              class="file-remove"
-              type="button"
-              :aria-label="t('common.delete')"
-              @click.stop.prevent="removeImage(file)"
-            >
-              <svg width="12" height="12" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2">
-                <line x1="18" y1="6" x2="6" y2="18" />
-                <line x1="6" y1="6" x2="18" y2="18" />
-              </svg>
-            </button>
-          </a>
-        </div>
-        <button
-          v-if="!data.readonly"
-          class="image-upload-trigger"
-          type="button"
-          :disabled="uploadingAttachments"
-          :aria-label="t('workflow.node.uploadImages')"
-          @click.stop.prevent="openImagePicker"
-          @pointerdown.stop
-          @pointerup.stop
-        >
-          <svg v-if="!uploadingAttachments" width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-            <path d="M12 5v14" />
-            <path d="M5 12h14" />
-          </svg>
-          <span v-else class="image-upload-loading" aria-hidden="true" />
-        </button>
       </div>
     </div>
 
@@ -423,7 +499,8 @@ async function uploadImages(files: File[]) {
   min-width: 260px;
   min-height: 360px;
   border: var(--border-width, 1px) solid $border-color;
-  border-radius: var(--radius-component, 8px);
+  border-top: 3px solid transparent;
+  border-radius: var(--radius-component, 12px);
   background: var(--theme-card-bg, $bg-card);
   box-shadow: 0 8px 24px rgba(0, 0, 0, 0.08);
   color: $text-primary;
@@ -431,6 +508,24 @@ async function uploadImages(files: File[]) {
   flex-direction: column;
   overflow: hidden;
   transition: border-color $transition-fast, box-shadow $transition-fast, transform $transition-fast;
+
+  &.status-running {
+    border-top-color: var(--accent-info);
+  }
+
+  &.status-completed {
+    border-top-color: $success;
+  }
+
+  &.status-failed {
+    border-top-color: $error;
+  }
+
+  &.status-pending_approval,
+  &.status-approval_rejected,
+  &.status-canceled {
+    border-top-color: $warning;
+  }
 
   &.selected {
     border-color: var(--accent-info);
@@ -451,12 +546,11 @@ async function uploadImages(files: File[]) {
 
 .node-header {
   display: flex;
-  align-items: center;
-  gap: calc(8px * var(--spacing-scale, 1));
-  padding: calc(12px * var(--spacing-scale, 1)) calc(14px * var(--spacing-scale, 1));
+  flex-direction: column;
+  align-items: stretch;
+  gap: calc(6px * var(--spacing-scale, 1));
+  padding: calc(10px * var(--spacing-scale, 1)) calc(12px * var(--spacing-scale, 1)) calc(8px * var(--spacing-scale, 1));
   border-bottom: var(--border-width, 1px) solid $border-light;
-  font-size: calc(var(--font-size-base, 14px) * 13 / 14);
-  font-weight: 600;
   flex: 0 0 auto;
   cursor: grab;
 
@@ -465,18 +559,72 @@ async function uploadImages(files: File[]) {
   }
 }
 
+.node-header-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: calc(8px * var(--spacing-scale, 1));
+}
+
+.node-drag-grip {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  color: $text-muted;
+  opacity: 0.55;
+  transition: opacity $transition-fast, color $transition-fast;
+}
+
+.node-header:hover .node-drag-grip {
+  opacity: 0.9;
+  color: $text-secondary;
+}
+
+.node-status-pill {
+  width: fit-content;
+  max-width: 100%;
+  display: inline-flex;
+  align-items: center;
+  gap: calc(6px * var(--spacing-scale, 1));
+  padding: calc(2px * var(--spacing-scale, 1)) calc(8px * var(--spacing-scale, 1));
+  border-radius: 999px;
+  background: rgba(var(--text-muted-rgb), 0.14);
+  color: $text-secondary;
+  font-size: calc(var(--font-size-base, 14px) * 12 / 14);
+  font-weight: 600;
+  line-height: var(--line-height, 1.2);
+}
+
+.node-title-input {
+  min-width: 0;
+
+  :deep(.n-input) {
+    background: transparent;
+    font-weight: 600;
+  }
+
+  :deep(.n-input-wrapper) {
+    padding-left: 0;
+    padding-right: 0;
+  }
+
+  :deep(.n-input__input-el) {
+    font-size: calc(var(--font-size-base, 14px) * 16 / 14);
+    font-weight: 600;
+  }
+
+  :deep(.n-input__border),
+  :deep(.n-input__state-border) {
+    border-color: transparent;
+  }
+}
+
 .node-status-label {
   min-width: 0;
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-}
-
-.node-status-with-tip {
-  min-width: 0;
-  display: inline-flex;
-  align-items: center;
-  gap: calc(8px * var(--spacing-scale, 1));
 }
 
 .node-status-tip {
@@ -489,51 +637,153 @@ async function uploadImages(files: File[]) {
   height: 8px;
   border-radius: 50%;
   flex-shrink: 0;
-  background: #9ca3af;
+  background: $text-muted;
 }
 
-.status-idle .node-status-dot {
-  background: #9ca3af;
+.status-idle .node-status-dot,
+.status-queued .node-status-dot,
+.status-skipped .node-status-dot {
+  background: $text-muted;
 }
 
-.status-queued .node-status-dot {
-  background: #64748b;
+.status-running .node-status-pill {
+  background: rgba(var(--accent-info-rgb), 0.14);
+  color: var(--accent-info);
 }
 
 .status-running .node-status-dot {
-  background: #2563eb;
-  box-shadow: 0 0 8px rgba(37, 99, 235, 0.65);
+  background: var(--accent-info);
+  box-shadow: 0 0 8px rgba(var(--accent-info-rgb), 0.55);
+  animation: node-status-pulse 1.6s ease-in-out infinite;
 }
 
-.status-pending_approval .node-status-dot {
-  background: #d97706;
-  box-shadow: 0 0 8px rgba(217, 119, 6, 0.55);
+@keyframes node-status-pulse {
+  0%, 100% {
+    opacity: 1;
+    transform: scale(1);
+  }
+  50% {
+    opacity: 0.55;
+    transform: scale(1.25);
+  }
 }
 
-.status-approval_rejected .node-status-dot {
-  background: #b45309;
+.status-pending_approval .node-status-pill,
+.status-approval_rejected .node-status-pill,
+.status-canceled .node-status-pill {
+  background: rgba(var(--warning-rgb), 0.16);
+  color: $warning;
+}
+
+.status-pending_approval .node-status-dot,
+.status-approval_rejected .node-status-dot,
+.status-canceled .node-status-dot {
+  background: $warning;
+}
+
+.status-completed .node-status-pill {
+  background: rgba(var(--success-rgb), 0.16);
+  color: $success;
 }
 
 .status-completed .node-status-dot {
-  background: #16a34a;
+  background: $success;
+}
+
+.status-failed .node-status-pill {
+  background: rgba(var(--error-rgb), 0.14);
+  color: $error;
 }
 
 .status-failed .node-status-dot {
-  background: #dc2626;
-}
-
-.status-canceled .node-status-dot {
-  background: #f97316;
+  background: $error;
 }
 
 .node-controls {
   display: flex;
   flex-direction: column;
-  gap: calc(10px * var(--spacing-scale, 1));
-  padding: calc(12px * var(--spacing-scale, 1));
+  gap: calc(8px * var(--spacing-scale, 1));
+  padding: calc(10px * var(--spacing-scale, 1)) calc(12px * var(--spacing-scale, 1)) calc(12px * var(--spacing-scale, 1));
   flex: 1;
   min-height: 0;
   overflow-y: auto;
+}
+
+.node-prompt {
+  flex: 1;
+  min-height: 120px;
+  display: flex;
+  flex-direction: column;
+  gap: calc(6px * var(--spacing-scale, 1));
+}
+
+.node-advanced {
+  display: flex;
+  flex-direction: column;
+  gap: calc(8px * var(--spacing-scale, 1));
+  border-top: var(--border-width, 1px) solid $border-light;
+  padding-top: calc(8px * var(--spacing-scale, 1));
+}
+
+.node-advanced-toggle {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: calc(6px * var(--spacing-scale, 1));
+  padding: calc(4px * var(--spacing-scale, 1)) calc(6px * var(--spacing-scale, 1));
+  border: none;
+  border-radius: var(--radius-sm, 6px);
+  background: transparent;
+  color: $text-secondary;
+  font-size: calc(var(--font-size-base, 14px) * 12 / 14);
+  font-weight: 500;
+  cursor: pointer;
+  transition: background-color $transition-fast, color $transition-fast;
+
+  &:hover {
+    background: rgba(var(--accent-primary-rgb), 0.06);
+    color: $text-primary;
+  }
+}
+
+.node-advanced-toggle-main {
+  display: inline-flex;
+  align-items: center;
+  gap: calc(4px * var(--spacing-scale, 1));
+  flex: 0 0 auto;
+}
+
+.node-advanced-chevron {
+  transition: transform $transition-fast;
+
+  &.expanded {
+    transform: rotate(90deg);
+  }
+}
+
+.node-advanced-badges {
+  display: inline-flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: calc(4px * var(--spacing-scale, 1));
+  min-width: 0;
+}
+
+.node-advanced-badge {
+  padding: 1px calc(6px * var(--spacing-scale, 1));
+  border-radius: 999px;
+  background: rgba(var(--accent-primary-rgb), 0.1);
+  color: var(--accent-primary);
+  font-size: calc(var(--font-size-base, 14px) * 10 / 14);
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+.node-advanced-body {
+  display: flex;
+  flex-direction: column;
+  gap: calc(8px * var(--spacing-scale, 1));
 }
 
 .node-field-row {
@@ -599,10 +849,10 @@ async function uploadImages(files: File[]) {
 }
 
 .image-upload-trigger {
-  width: 64px;
-  height: 64px;
+  width: 36px;
+  height: 36px;
   border: var(--border-width, 1px) dashed $border-color;
-  border-radius: $radius-sm;
+  border-radius: 999px;
   background: var(--theme-input-bg, $bg-input);
   color: $text-muted;
   display: inline-flex;
@@ -801,6 +1051,11 @@ async function uploadImages(files: File[]) {
 .workflow-handle.valid {
   opacity: 1;
   box-shadow: 0 0 0 3px rgba(var(--accent-info-rgb), 0.14);
+}
+
+.workflow-handle:hover {
+  transform: scale(1.22);
+  box-shadow: 0 0 0 4px rgba(var(--accent-info-rgb), 0.22);
 }
 
 .input-handle {

@@ -29,6 +29,7 @@ export interface BridgeRunPlanContext {
   contextId: string
   planId: string
   sessionTasksEnabled: boolean
+  backgroundContinuation?: boolean
 }
 
 export interface BridgeRunRecord {

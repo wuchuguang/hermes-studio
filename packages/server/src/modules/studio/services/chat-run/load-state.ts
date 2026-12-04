@@ -213,7 +213,11 @@ const readSessionStateFromDbAsync = async (sid: string): Promise<SessionState> =
 
     logger.info('[chat-run-socket] loaded session %s from DB (%d messages)', sid, messages.length)
     enrichPiDispatchStartMessages(messages, stateDbProfile)
+    const resolvedProfile = session?.profile && session.profile !== 'default'
+      ? session.profile
+      : stateDbProfile
     return {
+      profile: resolvedProfile,
       messages,
       messageTotal: actualDetail?.total || messages.length,
       messageLoadedCount: actualDetail?.messages.length || messages.length,

@@ -17,6 +17,7 @@ import { readAppConfig, writeAppConfig, providerDisplayLabel, type ModelVisibili
 import { listUserProfiles } from '../../studio/public/users'
 import { readModelContextRecord, upsertModelContextRecord } from '../../studio/public/provider-context'
 import { getModelContextLength } from '../services/models/context'
+import { getModelCapabilities as loadModelCapabilities, refreshModelCapabilities as syncModelCapabilities } from '../services/models/model-capabilities'
 import { isPlainModelSection } from '../services/models/model-section'
 import { createCatalogModelMetadataEnricher } from '../services/models/metadata'
 import { readProviderModelCatalogCache,
@@ -33,7 +34,7 @@ const PROVIDER_MODEL_CATALOG = buildProviderModelMap()
 
 type ModelMeta = { preview?: boolean; disabled?: boolean; alias?: string; reasoning?: boolean; reasoning_efforts?: string[] }
 type ProviderApiMode = 'chat_completions' | 'codex_responses' | 'anthropic_messages' | 'bedrock_converse' | 'codex_app_server'
-type AvailableGroup = { provider: string; label: string; base_url: string; models: string[]; api_key: string; credential_configured?: boolean; supports_gateway_auth?: boolean; api_mode?: ProviderApiMode; api_mode_by_model?: Record<string, ProviderApiMode | null>; builtin?: boolean; model_meta?: Record<string, ModelMeta>; available_models?: string[]; base_url_env?: string; provider_source?: 'custom_providers' | 'providers'; provider_key?: string; provider_editable?: boolean; editable_fields?: ProviderEditableField[]; model_refreshable?: boolean; model_refresh_reason?: string; model_restore_available?: boolean }
+type AvailableGroup = { provider: string; label: string; base_url: string; models: string[]; api_key: string; credential_configured?: boolean; supports_gateway_auth?: boolean; api_mode?: ProviderApiMode; api_mode_by_model?: Record<string, ProviderApiMode | null>; builtin?: boolean; enabled?: boolean; model_meta?: Record<string, ModelMeta>; available_models?: string[]; base_url_env?: string; provider_source?: 'custom_providers' | 'providers'; provider_key?: string; provider_editable?: boolean; editable_fields?: ProviderEditableField[]; model_refreshable?: boolean; model_refresh_reason?: string; model_restore_available?: boolean }
 type ModelVisibility = Record<string, ModelVisibilityRule>
 type CustomModels = Record<string, string[]>
 
@@ -184,6 +185,24 @@ function applyModelVisibility(groups: AvailableGroup[], visibility: ModelVisibil
       }
     })
     .filter(group => group.models.length > 0)
+}
+
+export function normalizeDisabledProviders(input: unknown): string[] {
+  return uniqueStrings(input)
+}
+
+export function applyDisabledProviders(
+  groups: AvailableGroup[],
+  disabledProviders: string[],
+  options: { includeDisabled?: boolean } = {},
+): AvailableGroup[] {
+  const disabledSet = new Set(normalizeDisabledProviders(disabledProviders))
+  const annotated = groups.map(group => ({
+    ...group,
+    enabled: !disabledSet.has(group.provider),
+  }))
+  if (options.includeDisabled) return annotated
+  return annotated.filter(group => group.enabled !== false)
 }
 
 // fork 定制：只显示 DeepSeek 与智谱 GLM 5.3 / GLM 5.3 Flash。
@@ -643,12 +662,14 @@ async function buildAvailableForProfile(
 async function getAvailableModelConfigForProfileImpl(profile: string) {
   const appConfig = await readAppConfig()
   const modelVisibility = normalizeModelVisibility(appConfig.modelVisibility)
+  const disabledProviders = normalizeDisabledProviders(appConfig.disabledProviders)
   const applyCatalogModelMetadata = createCatalogModelMetadataEnricher(
     group => filterModelsForProvider(group.provider, group.models, modelVisibility),
   )
   const modelCatalogCache = await readProviderModelCatalogCache()
   const result = await buildAvailableForProfile(profile || 'default', modelCatalogCache, appConfig, applyCatalogModelMetadata)
-  return { ...result, groups: applyProviderAllowlist(applyModelVisibility(applyModelAliases(result.groups, normalizeAliases(appConfig.modelAliases)), modelVisibility)) }
+  const visible = applyProviderAllowlist(applyModelVisibility(applyModelAliases(result.groups, normalizeAliases(appConfig.modelAliases)), modelVisibility))
+  return { ...result, groups: applyDisabledProviders(visible, disabledProviders) }
 }
 
 export async function getAvailableModelGroupsForProfile(profile: string): Promise<AvailableGroup[]> {
@@ -735,10 +756,13 @@ export async function getProviderModelCatalog(ctx: any) {
 export async function getAvailable(ctx: any) {
   try {
     const requestedProfile = requestedProfileName(ctx)
+    const includeDisabled = String(ctx.query?.includeDisabled || '') === '1'
+      || String(ctx.query?.includeDisabled || '').toLowerCase() === 'true'
     if (!requestedProfile) {
       const appConfig = await readAppConfig()
       const modelAliases = normalizeAliases(appConfig.modelAliases)
       const modelVisibility = normalizeModelVisibility(appConfig.modelVisibility)
+      const disabledProviders = normalizeDisabledProviders(appConfig.disabledProviders)
       const applyCatalogModelMetadata = createCatalogModelMetadataEnricher(
         group => filterModelsForProvider(group.provider, group.models, modelVisibility),
       )
@@ -750,7 +774,11 @@ export async function getAvailable(ctx: any) {
       )
       const mergedGroups = mergeAvailableGroups(profileResults.flatMap(result => result.groups))
       const groupsWithAliases = applyModelAliases(mergedGroups, modelAliases)
-      const visibleGroups = applyProviderAllowlist(applyModelVisibility(groupsWithAliases, modelVisibility))
+      const visibleGroups = applyDisabledProviders(
+        applyProviderAllowlist(applyModelVisibility(groupsWithAliases, modelVisibility)),
+        disabledProviders,
+        { includeDisabled },
+      )
       const activeProfile = requestScopedProfileName(ctx)
       const defaultProfile = profileResults.find(result => result.profile === activeProfile && (result.default || result.default_provider))
         || profileResults.find(result => result.default && result.default_provider)
@@ -774,12 +802,17 @@ export async function getAvailable(ctx: any) {
         allProviders: allProvidersBase,
         model_aliases: modelAliases,
         model_visibility: modelVisibility,
+        disabled_providers: disabledProviders,
         custom_models: customModels,
         profiles: profileResults.map(result => ({
           profile: result.profile,
           default: result.default,
           default_provider: result.default_provider,
-          groups: applyProviderAllowlist(applyModelVisibility(applyModelAliases(result.groups, modelAliases), modelVisibility)),
+          groups: applyDisabledProviders(
+            applyProviderAllowlist(applyModelVisibility(applyModelAliases(result.groups, modelAliases), modelVisibility)),
+            disabledProviders,
+            { includeDisabled },
+          ),
         })),
       }
       ctx.body = compactAvailableResponse(ctx.body)
@@ -789,6 +822,7 @@ export async function getAvailable(ctx: any) {
     const appConfigForProfile = await readAppConfig()
     const modelAliasesForProfile = normalizeAliases(appConfigForProfile.modelAliases)
     const modelVisibilityForProfile = normalizeModelVisibility(appConfigForProfile.modelVisibility)
+    const disabledProvidersForProfile = normalizeDisabledProviders(appConfigForProfile.disabledProviders)
     const applyCatalogModelMetadata = createCatalogModelMetadataEnricher(
       group => filterModelsForProvider(group.provider, group.models, modelVisibilityForProfile),
     )
@@ -796,7 +830,11 @@ export async function getAvailable(ctx: any) {
     const modelCatalogCacheForProfile = await readProviderModelCatalogCache()
     const profileResult = await buildAvailableForProfile(requestedProfile, modelCatalogCacheForProfile, appConfigForProfile, applyCatalogModelMetadata)
     const profileGroupsWithAliases = applyModelAliases(profileResult.groups, modelAliasesForProfile)
-    const visibleProfileGroups = applyProviderAllowlist(applyModelVisibility(profileGroupsWithAliases, modelVisibilityForProfile))
+    const visibleProfileGroups = applyDisabledProviders(
+      applyProviderAllowlist(applyModelVisibility(profileGroupsWithAliases, modelVisibilityForProfile)),
+      disabledProvidersForProfile,
+      { includeDisabled },
+    )
     const visibleProfileDefault = resolveVisibleDefault(profileResult.default, profileResult.default_provider, visibleProfileGroups)
     ctx.body = {
       default: visibleProfileDefault.defaultModel,
@@ -811,6 +849,7 @@ export async function getAvailable(ctx: any) {
       )),
       model_aliases: modelAliasesForProfile,
       model_visibility: modelVisibilityForProfile,
+      disabled_providers: disabledProvidersForProfile,
       custom_models: customModelsForProfile,
       profiles: [{
         profile: profileResult.profile,
@@ -1427,4 +1466,48 @@ export async function setModelVisibility(ctx: any) {
   }
 }
 
+export async function setProviderEnabled(ctx: any) {
+  const { provider, enabled } = (ctx.request.body || {}) as { provider?: string; enabled?: unknown }
+  const providerKey = String(provider || '').trim()
+  if (!providerKey) {
+    ctx.status = 400
+    ctx.body = { error: 'Missing provider' }
+    return
+  }
+  if (typeof enabled !== 'boolean') {
+    ctx.status = 400
+    ctx.body = { error: 'Invalid enabled value' }
+    return
+  }
+
+  try {
+    const appConfig = await readAppConfig()
+    const current = new Set(normalizeDisabledProviders(appConfig.disabledProviders))
+    if (enabled) {
+      current.delete(providerKey)
+    } else {
+      current.add(providerKey)
+    }
+    const saved = await writeAppConfig({ disabledProviders: Array.from(current) })
+    ctx.body = { success: true, disabled_providers: normalizeDisabledProviders(saved.disabledProviders) }
+  } catch (err: any) {
+    ctx.status = 500
+    ctx.body = { error: err.message }
+  }
+}
+
 export const getAvailableModelConfigForProfile = (profile: string, userId?: number) => withProviderAccount(userId || providerAccountId(profile), () => getAvailableModelConfigForProfileImpl(profile), profile)
+
+export async function getModelCapabilities(ctx: any) {
+  const profile = typeof ctx.query?.profile === 'string' && ctx.query.profile.trim()
+    ? ctx.query.profile.trim()
+    : getActiveProfileName()
+  ctx.body = await loadModelCapabilities(profile)
+}
+
+export async function refreshModelCapabilities(ctx: any) {
+  const profile = typeof ctx.query?.profile === 'string' && ctx.query.profile.trim()
+    ? ctx.query.profile.trim()
+    : getActiveProfileName()
+  ctx.body = await syncModelCapabilities(profile)
+}

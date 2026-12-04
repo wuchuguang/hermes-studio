@@ -1,10 +1,10 @@
 <script setup lang="ts">
 import { deploymentUrl } from '@/utils/deployment-url'
-import { ref, onMounted } from "vue";
+import { ref, onMounted, onUnmounted } from "vue";
 import { useRoute, useRouter } from "vue-router";
 import { useI18n } from "vue-i18n";
-import { setApiKey, clearApiKey, hasApiKey } from "@/api/client";
-import { fetchAuthStatus, loginWithPassword } from "@/api/studio/auth";
+import { rememberLoginTokens, clearApiKey, hasApiKey } from "@/api/client";
+import { fetchAuthStatus, isLoginPending, loginWithPassword, pollLoginChallenge, type LoginResponse } from "@/api/studio/auth";
 import { desktopBridge, isDesktopShell } from "@/utils/desktop-bridge";
 import { resolveLoginRedirect } from "@/utils/login-redirect";
 import { useTheme } from "@/composables/useTheme";
@@ -19,7 +19,11 @@ const password = ref("");
 const loading = ref(false);
 const errorMsg = ref("");
 const showLockResetHint = ref(false);
+const pending = ref<{ challengeId: string; pollToken: string; expiresAt: number } | null>(null);
+const pendingSeconds = ref(0);
 const desktopShell = isDesktopShell() && desktopBridge()?.remoteMode !== true;
+let pollTimer: ReturnType<typeof setTimeout> | undefined;
+let countdownTimer: ReturnType<typeof setInterval> | undefined;
 
 if (desktopShell) {
   // Desktop login is a recovery path. Drop stale JWTs before any background
@@ -37,11 +41,63 @@ onMounted(async () => {
   }
 });
 
+onUnmounted(() => {
+  if (pollTimer) clearTimeout(pollTimer);
+  if (countdownTimer) clearInterval(countdownTimer);
+});
+
+function stopCountdown() {
+  if (countdownTimer) clearInterval(countdownTimer);
+  countdownTimer = undefined;
+}
+
+function startCountdown(expiresAt: number) {
+  stopCountdown();
+  const tick = () => {
+    pendingSeconds.value = Math.max(0, Math.ceil((expiresAt - Date.now()) / 1000));
+  };
+  tick();
+  countdownTimer = setInterval(tick, 1000);
+}
+
+function finishLogin(session: LoginResponse) {
+  rememberLoginTokens(session.token, session.refreshToken);
+  activateUserTheme(session.userId, session.theme);
+  return router.replace(resolveLoginRedirect(route.query.redirect));
+}
+
+async function waitForMacApproval(challengeId: string, pollToken: string) {
+  try {
+    const result = await pollLoginChallenge(challengeId, pollToken);
+    if (result.status === "approved" && "token" in result && result.token) {
+      pending.value = null;
+      stopCountdown();
+      await finishLogin(result);
+      return;
+    }
+    if (result.status === "denied" || result.status === "expired" || result.status === "used" || result.status === "invalid") {
+      pending.value = null;
+      stopCountdown();
+      errorMsg.value = result.status === "denied" ? t("login.pendingDenied") : t("login.pendingExpired");
+      return;
+    }
+  } catch (err: any) {
+    errorMsg.value = err.message || t("login.connectionFailed");
+    pending.value = null;
+    stopCountdown();
+    return;
+  }
+  if (pending.value?.challengeId === challengeId) {
+    pollTimer = setTimeout(() => { void waitForMacApproval(challengeId, pollToken); }, 2000);
+  }
+}
+
 async function handleLogin() {
   await handlePasswordLogin();
 }
 
 async function handlePasswordLogin() {
+  if (loading.value || pending.value) return;
   if (!username.value.trim() || !password.value) {
     errorMsg.value = t("login.credentialsRequired");
     return;
@@ -53,11 +109,21 @@ async function handlePasswordLogin() {
 
   try {
     const session = await loginWithPassword(username.value.trim(), password.value);
-    setApiKey(session.token);
-    activateUserTheme(session.userId, session.theme);
-    await router.replace(resolveLoginRedirect(route.query.redirect));
+    if (isLoginPending(session)) {
+      pending.value = {
+        challengeId: session.challengeId,
+        pollToken: session.pollToken,
+        expiresAt: session.expiresAt,
+      };
+      startCountdown(session.expiresAt);
+      void waitForMacApproval(session.challengeId, session.pollToken);
+      return;
+    }
+    await finishLogin(session);
   } catch (err: any) {
-    if (err.status === 429 || err.status === 503) {
+    if (err.code === "login_confirmation_limit") {
+      errorMsg.value = t("login.pendingLimit");
+    } else if (err.status === 429 || err.status === 503) {
       errorMsg.value = t("login.tooManyAttempts");
       showLockResetHint.value = true;
     } else {
@@ -75,10 +141,15 @@ async function handlePasswordLogin() {
       <div class="login-logo">
         <img :src="deploymentUrl('/logo.png')" alt="Ekko Studio" width="80" height="80" />
       </div>
-      <h1 class="login-title">{{ t("login.title") }}</h1>
-      <p class="login-desc">{{ t("login.description") }}</p>
+      <h1 class="login-title">{{ pending ? t("login.pendingTitle") : t("login.title") }}</h1>
+      <p v-if="!pending" class="login-desc">{{ t("login.description") }}</p>
+      <div v-else class="login-form">
+        <p class="login-desc">{{ t("login.pendingDescription") }}</p>
+        <p class="login-desc">{{ t("login.pendingCountdown", { seconds: pendingSeconds }) }}</p>
+        <div v-if="errorMsg" class="login-error">{{ errorMsg }}</div>
+      </div>
 
-      <form class="login-form" @submit.prevent="handleLogin">
+      <form v-if="!pending" class="login-form" @submit.prevent="handleLogin">
         <input
           v-model="username"
           type="text"
@@ -91,7 +162,6 @@ async function handlePasswordLogin() {
           type="password"
           class="login-input"
           :placeholder="t('login.passwordPlaceholder')"
-          @keyup.enter="handleLogin"
         />
 
         <div v-if="errorMsg" class="login-error">{{ errorMsg }}</div>
@@ -178,7 +248,7 @@ async function handlePasswordLogin() {
   outline: none;
   transition: border-color $transition-fast;
   box-sizing: border-box;
-  font-family: var(--font-code, $font-code);
+  font-family: $font-ui;
 
   &::placeholder {
     color: $text-muted;
@@ -218,8 +288,8 @@ async function handlePasswordLogin() {
   width: 100%;
   padding: calc(14px * var(--spacing-scale, 1));
   border: none;
-  border-radius: $radius-sm;
-  background: $text-primary;
+  border-radius: 999px;
+  background: $accent-primary;
   color: var(--text-on-accent);
   font-size: calc(var(--font-size-base, 14px) * 15 / 14);
   font-weight: 500;

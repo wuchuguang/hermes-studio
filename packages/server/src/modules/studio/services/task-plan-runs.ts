@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import type { TaskPlanSnapshot } from '../contracts/task-plan'
+import type { SessionTasksSnapshot } from '../contracts/session-task'
 
 type PlanUpdate = Pick<TaskPlanSnapshot, 'explanation' | 'plan'>
 type TerminalState = Exclude<TaskPlanSnapshot['execution_state'], 'running'>
@@ -9,7 +10,7 @@ type RunState = { isWorking: boolean; isAborting?: boolean; runId?: string; acti
 function activeTurnId(state: RunState | undefined): string {
   return state?.activeRunMarker || state?.responseRun?.runMarker || state?.runId || ''
 }
-type Binding = { planId: string; sessionId: string; profile: string; resolve: () => RunState | undefined; sessionTasksEnabled: boolean; runId?: string; snapshot?: TaskPlanSnapshot; publish?: (snapshot: TaskPlanSnapshot) => void }
+type Binding = { planId: string; sessionId: string; profile: string; resolve: () => RunState | undefined; sessionTasksEnabled: boolean; backgroundContinuation?: boolean; runId?: string; snapshot?: TaskPlanSnapshot; publish?: (snapshot: TaskPlanSnapshot) => void }
 
 export class TaskPlanError extends Error {
   constructor(message: string, public readonly status = 400) { super(message) }
@@ -41,6 +42,39 @@ export function parseTaskPlanUpdate(input: Record<string, unknown>): PlanUpdate 
   return { ...(input.explanation !== undefined ? { explanation: input.explanation as string } : {}), plan }
 }
 
+/**
+ * 跨轮续做判定：派给后台工人/子代理的活会跨多轮，上一轮的卡片在轮次结束时定格为未完成。
+ * 若新一轮首个计划复述了上一张卡至少一半的未完成步骤（文字相同；或后台唤醒续跑时复用了一半以上未完成步骤 id；
+ * 或普通续轮同时命中至少一条未完成步骤文字且复用了一半以上未完成步骤 id），视为同一项工作，沿用原卡片身份。
+ */
+export function matchContinuedTaskPlan(
+  previous: TaskPlanSnapshot | undefined,
+  plan: ReadonlyArray<Pick<TaskPlanSnapshot['plan'][number], 'id' | 'step'>>,
+  backgroundContinuation = false,
+): TaskPlanSnapshot | undefined {
+  if (!previous || previous.execution_state === 'running') return undefined
+  const steps = new Set<string>()
+  const ids = new Set<string>()
+  for (const step of plan) {
+    steps.add(step.step)
+    ids.add(step.id)
+  }
+  let unfinished = 0
+  let repeatedText = 0
+  let repeatedId = 0
+  for (const step of previous.plan) {
+    if (step.status === 'completed') continue
+    unfinished += 1
+    if (steps.has(step.step)) repeatedText += 1
+    if (ids.has(step.id)) repeatedId += 1
+  }
+  if (unfinished === 0) return undefined
+  if (repeatedText * 2 >= unfinished) return previous
+  if (backgroundContinuation && repeatedId * 2 >= unfinished) return previous
+  if (repeatedText >= 1 && repeatedId * 2 >= unfinished) return previous
+  return undefined
+}
+
 /** Per-turn capabilities: an old MCP call cannot write into a later turn or another profile. */
 export class TaskPlanRuns {
   private readonly bindings = new Map<string, Binding>()
@@ -52,41 +86,32 @@ export class TaskPlanRuns {
     private readonly latest?: (sessionId: string) => TaskPlanSnapshot | undefined,
   ) {}
 
-  /**
-   * 跨轮续做：派给后台工人的活会跨多轮，上一轮的卡片在轮次结束时定格为未完成。
-   * 本轮首个计划若复述了上一张卡至少一半的未完成步骤（文字相同），视为同一项工作，
-   * 沿用原卡片身份继续更新，不再新建一张步骤重复的卡片。群聊计划自带发布通道，不参与。
-   */
   private continuedPlan(binding: Binding, plan: PlanUpdate['plan']): TaskPlanSnapshot | undefined {
     if (binding.publish) return undefined
     const previous = this.latest?.(binding.sessionId)
-    if (!previous || previous.execution_state === 'running' || !previous.plan_id.startsWith('mcp:')) return undefined
-    const steps = new Set<string>()
-    for (const step of plan) steps.add(step.step)
-    let unfinished = 0
-    let repeated = 0
-    for (const step of previous.plan) {
-      if (step.status === 'completed') continue
-      unfinished += 1
-      if (steps.has(step.step)) repeated += 1
-    }
-    return unfinished > 0 && repeated * 2 >= unfinished ? previous : undefined
+    if (!previous?.plan_id.startsWith('mcp:')) return undefined
+    return matchContinuedTaskPlan(previous, plan, binding.backgroundContinuation)
   }
 
-  begin(sessionId: string, profile: string, resolve: Binding['resolve'], publish?: Binding['publish'], sessionTasksEnabled = false): string {
+  begin(sessionId: string, profile: string, resolve: Binding['resolve'], publish?: Binding['publish'], sessionTasksEnabled = false, backgroundContinuation = false): string {
     this.finishSession(sessionId, 'interrupted')
     const contextId = randomUUID()
     // Durable plan identity must not expose the per-turn authorization context.
-    this.bindings.set(contextId, { planId: `mcp:${randomUUID()}`, sessionId, profile, resolve, publish, sessionTasksEnabled })
+    this.bindings.set(contextId, { planId: `mcp:${randomUUID()}`, sessionId, profile, resolve, publish, sessionTasksEnabled, backgroundContinuation })
     this.sessions.set(sessionId, contextId)
     return contextId
   }
 
   /** 本轮计划凭证中需要跨 Studio 重启保留的部分；群聊计划的发布通道无法落盘，不参与。 */
-  describe(contextId: string): { contextId: string; planId: string; sessionTasksEnabled: boolean } | undefined {
+  describe(contextId: string): { contextId: string; planId: string; sessionTasksEnabled: boolean; backgroundContinuation?: boolean } | undefined {
     const binding = this.bindings.get(contextId)
     if (!binding || binding.publish) return undefined
-    return { contextId, planId: binding.planId, sessionTasksEnabled: binding.sessionTasksEnabled }
+    return {
+      contextId,
+      planId: binding.planId,
+      sessionTasksEnabled: binding.sessionTasksEnabled,
+      ...(binding.backgroundContinuation ? { backgroundContinuation: true } : {}),
+    }
   }
 
   /**
@@ -94,7 +119,7 @@ export class TaskPlanRuns {
    * snapshot 为该轮已写入的计划（没有写过则为空），后续更新接在它的版本号之后。
    */
   restore(
-    saved: { contextId: string; planId: string; sessionTasksEnabled: boolean },
+    saved: { contextId: string; planId: string; sessionTasksEnabled: boolean; backgroundContinuation?: boolean },
     sessionId: string,
     profile: string,
     runId: string,
@@ -104,7 +129,13 @@ export class TaskPlanRuns {
     if (this.bindings.has(saved.contextId)) return
     this.finishSession(sessionId, 'interrupted')
     this.bindings.set(saved.contextId, {
-      planId: saved.planId, sessionId, profile, resolve, sessionTasksEnabled: saved.sessionTasksEnabled, runId,
+      planId: saved.planId,
+      sessionId,
+      profile,
+      resolve,
+      sessionTasksEnabled: saved.sessionTasksEnabled,
+      backgroundContinuation: Boolean(saved.backgroundContinuation),
+      runId,
       ...(snapshot ? { snapshot } : {}),
     })
     this.sessions.set(sessionId, saved.contextId)
@@ -195,14 +226,43 @@ export function sessionTasksRunInstruction(): string {
 Keep one goal per user outcome. Reuse its id for follow-ups, refinements, corrections, implementation constraints and reopening; these do not become separate goals. Create a new goal only for a distinct outcome worth tracking, using ekko_studio_update_session_tasks before executing it. Use a concise outcome-focused title. Write the summary in one or two short sentences about the result and any remaining blocker; keep code symbols, pixel values, file counts, commands and test logs in the conversation, and verification evidence in completion_evidence. Send only changed/new goals with the revision returned by the latest read/update; omitted goals are retained. Before the final response, save changes to tracked goals and mark a goal completed only when its requested outcome is verified, including concise completion_evidence. Ending a turn, a successful run or completed plan steps alone never completes a goal. If interrupted, leave unfinished goals open and reconcile them next turn. These session records are separate from ekko_studio_update_plan's per-turn execution steps and have no page card. Do not execute old goals without authorization from the current conversation. Use only the latest turn context_id and never choose another session. Unavailable in delegated, background, workflow, global-agent or group-chat contexts.`
 }
 
-/** Attach changing run metadata to the latest input, outside cached system prompts. */
-export function taskPlanTurnInstruction(contextId: string, sessionTasksEnabled = false): string {
-  return `<studio_task_plan_context>\n${taskPlanRunInstruction()}\nCurrent turn context_id="${contextId}". This supersedes all older task-plan contexts and discovery instructions, including cached system instructions.\n</studio_task_plan_context>`
-    + (sessionTasksEnabled ? `\n\n<studio_session_tasks_context>\n${sessionTasksRunInstruction()}\nCurrent turn context_id="${contextId}". This supersedes all older session-task contexts.\n</studio_session_tasks_context>` : '')
+export function formatUnfinishedPlanContext(previousPlan?: TaskPlanSnapshot, toolName = 'ekko_studio_update_plan', requireMcpPrefix = true): string {
+  if (!previousPlan || (requireMcpPrefix && !previousPlan.plan_id.startsWith('mcp:'))) return ''
+  if (!previousPlan.plan.some(step => step.status !== 'completed')) return ''
+  const lines = previousPlan.plan.map(step => `- [${step.status}] ${step.id}: ${step.step}`)
+  const contextHint = toolName === 'ekko_studio_update_plan' ? " using the current turn's context_id" : ''
+  return `\nExisting unfinished task plan in this session (continue updating this same plan via ${toolName}${contextHint}; keep existing step ids and step text unchanged so Studio updates the same card; after collecting/verifying background or pi worker results, immediately mark finished steps as "completed" and advance the next active step to "in_progress" before replying or dispatching more work):\n${lines.join('\n')}`
 }
 
-export function withTaskPlanTurnContext<T extends { type: string; text?: string }>(message: string | T[], contextId?: string, sessionTasksEnabled = false): string | Array<T | { type: 'text'; text: string }> {
+export function formatOpenSessionTasksContext(snapshot?: SessionTasksSnapshot, toolName = 'ekko_studio_update_session_tasks'): string {
+  if (!snapshot?.tasks?.length) return ''
+  const openTasks = snapshot.tasks.filter(task => task.status === 'open')
+  if (!openTasks.length) return ''
+  const lines = openTasks.map(task => `- [open] ${task.id}: ${task.title}`)
+  return `\nOpen session goals in this session (current revision=${snapshot.revision}; when verified complete or progress changes—including after background/pi worker verification—update them via ${toolName}):\n${lines.join('\n')}`
+}
+
+/** Attach changing run metadata to the latest input, outside cached system prompts. */
+export function taskPlanTurnInstruction(
+  contextId: string,
+  sessionTasksEnabled = false,
+  previousPlan?: TaskPlanSnapshot,
+  openSessionTasks?: SessionTasksSnapshot,
+): string {
+  const unfinishedPlan = formatUnfinishedPlanContext(previousPlan)
+  const openGoals = sessionTasksEnabled ? formatOpenSessionTasksContext(openSessionTasks) : ''
+  return `<studio_task_plan_context>\n${taskPlanRunInstruction()}\nCurrent turn context_id="${contextId}". This supersedes all older task-plan contexts and discovery instructions, including cached system instructions.${unfinishedPlan}\n</studio_task_plan_context>`
+    + (sessionTasksEnabled ? `\n\n<studio_session_tasks_context>\n${sessionTasksRunInstruction()}\nCurrent turn context_id="${contextId}". This supersedes all older session-task contexts.${openGoals}\n</studio_session_tasks_context>` : '')
+}
+
+export function withTaskPlanTurnContext<T extends { type: string; text?: string }>(
+  message: string | T[],
+  contextId?: string,
+  sessionTasksEnabled = false,
+  previousPlan?: TaskPlanSnapshot,
+  openSessionTasks?: SessionTasksSnapshot,
+): string | Array<T | { type: 'text'; text: string }> {
   if (!contextId) return message
-  const text = taskPlanTurnInstruction(contextId, sessionTasksEnabled)
+  const text = taskPlanTurnInstruction(contextId, sessionTasksEnabled, previousPlan, openSessionTasks)
   return typeof message === 'string' ? `${message}\n\n${text}` : [...message, { type: 'text', text }]
 }

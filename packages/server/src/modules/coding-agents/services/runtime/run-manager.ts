@@ -48,6 +48,7 @@ import { NativeTurnUsage, type NativeUsageRow } from './native-usage'
 import { RunToolTiming } from './tool-timing'
 import { readCodexTurnAccounting } from '../codex/usage'
 import { getCodingAgentGlobalHome } from '../../../studio/public/coding-agent-global-home'
+import { isStudioRunnerDaemon, studioRunnerClient, type RunnerSessionSnapshot } from '../../../studio/public/runner'
 import {
   isContextWindowExceededError,
   nativeContextRecoveryMessage,
@@ -728,7 +729,44 @@ export class CodingAgentRunManager {
     return [...this.runs.values()].some(run => run.launch.agentId === id && !run.exited)
   }
 
+  private useRemoteRunner(): boolean {
+    return !isStudioRunnerDaemon() && studioRunnerClient.isConnected()
+  }
+
+  listActiveSnapshots(): Array<Omit<RunnerSessionSnapshot, 'kind' | 'lastSeq'>> {
+    const out: Array<Omit<RunnerSessionSnapshot, 'kind' | 'lastSeq'>> = []
+    for (const run of this.runs.values()) {
+      if (run.exited) continue
+      const running = run.launch.agentId === 'pi'
+        ? run.turnActive === true
+        : childIsRunning(run.currentChild) || run.turnActive === true
+      out.push({
+        sessionId: run.launch.sessionId,
+        runId: run.id,
+        agentId: run.launch.agentId,
+        model: (run.launch.agentId === 'cursor' || (run.launch.agentId === 'antigravity' && run.launch.mode === 'global'))
+          ? run.nativeUsage?.model || ''
+          : run.launch.model,
+        provider: run.launch.provider,
+        workspaceDir: run.launch.workspaceDir,
+        nativeSessionId: String(run.launch.agentNativeSessionId || '').trim(),
+        profile: run.launch.profile,
+        source: run.state.source || 'coding_agent',
+        running,
+        processing: running,
+        messageCount: run.state.messages.length,
+        mode: run.launch.mode,
+        apiMode: run.launch.apiMode,
+        reasoningEffort: run.launch.reasoningEffort,
+      })
+    }
+    return out
+  }
+
   isAgentBusyForUpdate(id: string): boolean {
+    if (this.useRemoteRunner()) {
+      return studioRunnerClient.listCachedRuns().some(r => r.kind === 'coding' && r.agentId === id && (r.running || r.processing))
+    }
     if (this.memoryExportChildren.size > 0) return true
     return [...this.runs.values()].some(run => run.launch.agentId === id && !run.exited && (
       childIsRunning(run.currentChild) || Boolean(run.pty) || run.turnActive === true
@@ -743,11 +781,19 @@ export class CodingAgentRunManager {
   }
 
   hasSession(sessionId: string): boolean {
+    if (this.useRemoteRunner()) {
+      const cached = studioRunnerClient.getCachedRun(sessionId)
+      return Boolean(cached && cached.kind === 'coding')
+    }
     const run = this.getBySession(sessionId)
     return Boolean(run && !run.exited)
   }
 
   isSessionProcessing(sessionId: string): boolean {
+    if (this.useRemoteRunner()) {
+      const cached = studioRunnerClient.getCachedRun(sessionId)
+      return Boolean(cached && cached.kind === 'coding' && cached.processing)
+    }
     const run = this.getBySession(sessionId)
     if (!run) return false
     return run.launch.agentId === 'pi'
@@ -756,6 +802,10 @@ export class CodingAgentRunManager {
   }
 
   runIdForSession(sessionId: string): string | undefined {
+    if (this.useRemoteRunner()) {
+      const cached = studioRunnerClient.getCachedRun(sessionId)
+      return cached && cached.kind === 'coding' ? cached.runId : undefined
+    }
     const run = this.getBySession(sessionId)
     return run && !run.exited ? run.id : undefined
   }
@@ -770,6 +820,21 @@ export class CodingAgentRunManager {
     apiMode?: ApiMode
     studioMcpTokenFile?: string
   }): boolean {
+    if (this.useRemoteRunner()) {
+      const cached = studioRunnerClient.getCachedRun(sessionId)
+      if (!cached || cached.kind !== 'coding') return false
+      const mode = launch.mode === 'global' ? 'global' : 'scoped'
+      if (cached.agentId !== launch.agentId) return false
+      if (cached.mode && cached.mode !== mode) return false
+      if (mode === 'global' && String(cached.model || '').trim() !== String(launch.model || '').trim()) return false
+      if (mode === 'scoped') {
+        const provider = String(launch.provider || '').trim()
+        const model = String(launch.model || '').trim()
+        if (provider && cached.provider !== provider) return false
+        if (model && cached.model !== model) return false
+      }
+      return true
+    }
     const run = this.getBySession(sessionId)
     if (!run || run.exited) return false
     const mode = launch.mode === 'global' ? 'global' : 'scoped'
@@ -793,6 +858,46 @@ export class CodingAgentRunManager {
 
   start(launch: CodingAgentRunLaunch): { runId: string; pid: number } {
     if (agentUpdateLocked(launch.agentId)) throw new Error('Agent is updating; retry after completion')
+    if (this.useRemoteRunner()) {
+      const existing = studioRunnerClient.getCachedRun(launch.sessionId)
+      if (existing && existing.kind === 'coding') {
+        return { runId: existing.runId, pid: 0 }
+      }
+      const runId = launch.agentSessionId || makeId()
+      const state = launch.state
+      if (state) {
+        state.isWorking = true
+        state.profile = launch.profile
+        state.source = launch.sessionSource === 'group_chat'
+          ? 'group_chat'
+          : launch.sessionSource === 'workflow'
+            ? 'workflow'
+            : 'coding_agent'
+        state.runId = runId
+      }
+      const { state: _omitState, ...wireLaunch } = launch
+      studioRunnerClient.setCachedRun({
+        sessionId: launch.sessionId,
+        kind: 'coding',
+        runId,
+        agentId: launch.agentId,
+        model: launch.model,
+        provider: launch.provider,
+        workspaceDir: launch.workspaceDir,
+        nativeSessionId: String(launch.agentNativeSessionId || ''),
+        profile: launch.profile,
+        source: launch.sessionSource || 'coding_agent',
+        running: true,
+        processing: true,
+        messageCount: 0,
+        lastSeq: 0,
+        mode: launch.mode,
+        apiMode: launch.apiMode,
+        reasoningEffort: launch.reasoningEffort,
+      })
+      studioRunnerClient.fire('coding.start', { launch: { ...wireLaunch, agentSessionId: runId } })
+      return { runId, pid: 0 }
+    }
     const existingRunId = this.sessionIndex.get(launch.sessionId)
     if (existingRunId) {
       const existing = this.runs.get(existingRunId)
@@ -920,6 +1025,17 @@ export class CodingAgentRunManager {
   }
 
   send(sessionId: string, input: string, options: CodingAgentRunSendOptions = {}): { runId: string; messageId?: number } {
+    if (this.useRemoteRunner()) {
+      const cached = studioRunnerClient.getCachedRun(sessionId)
+      if (!cached || cached.kind !== 'coding') throw new Error('Coding agent session not found')
+      if (agentUpdateLocked(cached.agentId)) throw new Error('Agent is updating; retry after completion')
+      const text = String(input || '').trim()
+      const images = Array.isArray(options.images) ? options.images : []
+      if (!text && images.length === 0) throw new Error('Input is required')
+      studioRunnerClient.setCachedRun({ ...cached, running: true, processing: true })
+      studioRunnerClient.fire('coding.send', { sessionId, input, options })
+      return { runId: cached.runId }
+    }
     const run = this.getBySession(sessionId)
     if (!run) throw new Error('Coding agent session not found')
     if (run.nativeCompletionPending) throw new Error('Coding agent is still completing the previous input')
@@ -998,6 +1114,20 @@ export class CodingAgentRunManager {
   }
 
   getRunInfo(sessionId: string): CodingAgentRunInfo | null {
+    if (this.useRemoteRunner()) {
+      const cached = studioRunnerClient.getCachedRun(sessionId)
+      if (!cached || cached.kind !== 'coding') return null
+      return {
+        exists: true,
+        running: cached.running,
+        agentId: cached.agentId,
+        model: cached.model,
+        provider: cached.provider,
+        workspaceDir: cached.workspaceDir,
+        nativeSessionId: cached.nativeSessionId,
+        messageCount: cached.messageCount,
+      }
+    }
     const run = this.getBySession(sessionId)
     if (!run) return null
     return {
@@ -1068,17 +1198,22 @@ export class CodingAgentRunManager {
   }
 
   getPiSessionStats(sessionId: string): Promise<PiNativeSessionStats> {
+    if (this.useRemoteRunner()) return studioRunnerClient.call<PiNativeSessionStats>('coding.getPiSessionStats', { sessionId })
     const run = this.requirePiRpcRun(sessionId)
     return this.requestPiRpc<PiNativeSessionStats>(run, { type: 'get_session_stats' })
   }
 
   getPiSessionState(sessionId: string): Promise<PiNativeSessionState> {
+    if (this.useRemoteRunner()) return studioRunnerClient.call<PiNativeSessionState>('coding.getPiSessionState', { sessionId })
     const run = this.requirePiRpcRun(sessionId)
     return this.requestPiRpc<PiNativeSessionState>(run, { type: 'get_state' })
   }
 
   /** Observe before stopping: cleanup removes the run before its process exits. */
   waitForSessionExit(sessionId: string): Promise<void> {
+    if (this.useRemoteRunner()) {
+      return studioRunnerClient.call('coding.waitForSessionExit', { sessionId }, 15000).then(() => {}, () => {})
+    }
     const pending = this.sessionExits.get(sessionId)
     const run = this.getBySession(sessionId)
     if (!run || pending?.run === run) return pending?.promise || Promise.resolve()
@@ -1097,6 +1232,12 @@ export class CodingAgentRunManager {
   }
 
   stop(sessionId: string, options: { reportClosed?: boolean } = {}): boolean {
+    if (this.useRemoteRunner()) {
+      const had = this.hasSession(sessionId)
+      studioRunnerClient.deleteCachedRun(sessionId)
+      studioRunnerClient.fire('coding.stop', { sessionId, options })
+      return had
+    }
     const run = this.getBySession(sessionId)
     if (!run) return false
     if (options.reportClosed === false) run.stoppedByUser = true
@@ -1109,6 +1250,13 @@ export class CodingAgentRunManager {
     expectedRunId?: string,
     expectedTurn?: { responseId: string; runMarker?: string },
   ): Promise<CodingAgentQueueInsertionInterruptResult> {
+    if (this.useRemoteRunner()) {
+      return studioRunnerClient.call<CodingAgentQueueInsertionInterruptResult>('coding.interruptForQueueInsertion', {
+        sessionId,
+        runId: expectedRunId,
+        options: expectedTurn,
+      })
+    }
     const run = this.getBySession(sessionId)
     if (!run || run.exited) return { status: 'not_found' }
     if (expectedRunId && run.id !== expectedRunId) return { status: 'run_mismatch' }
@@ -1194,6 +1342,11 @@ export class CodingAgentRunManager {
   }
 
   resolveApproval(sessionId: string, approvalId: string, choice = 'deny'): { handled: boolean; resolved: boolean } {
+    if (this.useRemoteRunner()) {
+      if (!this.hasSession(sessionId)) return { handled: false, resolved: false }
+      studioRunnerClient.fire('coding.resolveApproval', { sessionId, approvalId, choice })
+      return { handled: true, resolved: true }
+    }
     const run = this.getBySession(sessionId)
     const pendingApproval = run?.pendingApprovals?.get(approvalId)
     if (run && pendingApproval) {
@@ -1226,6 +1379,11 @@ export class CodingAgentRunManager {
   }
 
   resolveClarification(sessionId: string, clarifyId: string, responseValue = ''): { handled: boolean; resolved: boolean } {
+    if (this.useRemoteRunner()) {
+      if (!this.hasSession(sessionId)) return { handled: false, resolved: false }
+      studioRunnerClient.fire('coding.resolveClarification', { sessionId, clarifyId, response: responseValue })
+      return { handled: true, resolved: true }
+    }
     const run = this.getBySession(sessionId)
     const request = run?.piUiRequests?.get(clarifyId)
     if (!run || !request || !['select', 'input', 'editor'].includes(request.method)) {
@@ -1257,6 +1415,11 @@ export class CodingAgentRunManager {
   }
 
   handleProxyUsageEvent(agentSessionId: string | undefined, event: CanonicalResponsesEvent, apiDuration?: number, baseUrl?: string) {
+    if (this.useRemoteRunner()) {
+      if (!agentSessionId) return false
+      studioRunnerClient.fire('coding.handleProxyUsageEvent', { agentSessionId, event, apiDuration, baseUrl })
+      return true
+    }
     if (!agentSessionId || !['response.completed', 'response.failed', 'response.incomplete'].includes(event.type)) return
     const run = this.runs.get(agentSessionId)
     if (!run || run.launch.mode !== 'scoped') return
@@ -1297,6 +1460,11 @@ export class CodingAgentRunManager {
   }
 
   handleResponseEvent(agentSessionId: string | undefined, event: CanonicalResponsesEvent) {
+    if (this.useRemoteRunner()) {
+      if (!agentSessionId) return false
+      studioRunnerClient.fire('coding.handleResponseEvent', { agentSessionId, event })
+      return true
+    }
     if (!agentSessionId) return
     const run = this.runs.get(agentSessionId)
     if (!run) return
@@ -1539,6 +1707,10 @@ export class CodingAgentRunManager {
   }
 
   shutdown() {
+    if (this.useRemoteRunner()) {
+      logger.info('[coding-agent-run] leaving remote studio-runner sessions alive across Studio shutdown')
+      return
+    }
     for (const run of [...this.runs.values()]) this.cleanupRun(run, { kill: true })
     for (const child of this.memoryExportChildren) forceKillChildProcess(child)
     this.memoryExportChildren.clear()

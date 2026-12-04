@@ -8,6 +8,7 @@ import { getWebUiHome } from '../../public/config'
 import { personError } from '../../contracts/person'
 import { personUser } from './catalog'
 import { personUpdated } from '../../repositories/person-updates'
+import { forgetDeskMemory, listDeskMemories, memoryProject } from '../shared-memory/desk'
 
 const stores = new Map<string, { service: MemoryService; store: SqliteMemoryStore }>()
 
@@ -30,12 +31,48 @@ export function personMemory(userId: number, sessionId = `person-memory-${userId
   return { service: memory.service, identity }
 }
 
-export async function personMemories(userId: number) {
+export async function personMemories(userId: number, sessionId = '', workspace = '') {
   const { service, identity } = personMemory(userId)
-  return service.list({ profileId: identity.profileId, scopes: identity.recallScopes, limit: 500 })
+  const local = (await service.list({ profileId: identity.profileId, scopes: identity.recallScopes, limit: 500 }))
+    .map(record => ({ ...record, source: 'local' as const }))
+  const project = workspace.trim() ? memoryProject(workspace) : ''
+  const owner = sessionId.trim() ? { kind: 'bot' as const, id: sessionId.trim() } : null
+  const mcpRows = await listDeskMemories(owner, project, 150)
+  const mcp = mcpRows
+    .filter(row => typeof row.id === 'number' && typeof row.content === 'string' && row.content.trim().length > 0)
+    .map(row => {
+      const bank = row.bank || (row.scope === 'global' ? '_global' : `${row.project || project || 'studio'}/_project`)
+      return {
+        id: `mcp:${bank}:${row.id}`,
+        content: row.content!,
+        revision: 1,
+        source: 'mcp' as const,
+        bank,
+        mcp_id: row.id!,
+        scope: row.scope === 'global' ? 'global' as const : 'project' as const,
+        project: row.project ?? null,
+        topic: row.topic || '',
+        agent: row.agent || '',
+        pinned: Boolean(row.pinned),
+        updated_at: row.updated_at || '',
+      }
+    })
+  return [...mcp, ...local]
 }
 
+const MCP_MEMORY_ID_RE = /^mcp:([^:]+):(\d+)$/
+
 export async function forgetPersonMemory(userId: number, id: string, revision: number) {
+  const mcpMatch = MCP_MEMORY_ID_RE.exec(id)
+  if (mcpMatch) {
+    personUser(userId)
+    const bank = mcpMatch[1]!
+    const mcpId = Number(mcpMatch[2])
+    const deleted = await forgetDeskMemory(mcpId, bank)
+    if (!deleted) throw personError('Memory not found or already deleted', 409)
+    personUpdated(userId)
+    return { deletedIds: [id], bank, mcpId }
+  }
   const { service, identity } = personMemory(userId)
   const result = await service.forget({ id, expectedRevision: revision, identity, mode: 'hard', actor: 'user', reason: 'User deleted this Person memory.' })
   if (!result.deletedIds.length) throw personError(result.reason || 'Memory not found or changed', 409)

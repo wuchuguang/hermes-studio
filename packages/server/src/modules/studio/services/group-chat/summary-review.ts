@@ -32,6 +32,24 @@ const RULES = [
   { id: 'unsupported_completion', prompt: 'Does the candidate summary add an unsupported fact or present an unverified self-reported completion as verified?' },
 ] as const
 
+export type RoomJevSummaryReviewMode = 'inherit' | 'off'
+export type RoomJevSummaryRevisionMode = 'inherit' | 'on' | 'off'
+
+function normalizeRoomSummaryReviewMode(value: unknown): RoomJevSummaryReviewMode {
+  return value === 'off' ? 'off' : 'inherit'
+}
+
+function normalizeRoomSummaryRevisionMode(value: unknown): RoomJevSummaryRevisionMode {
+  return value === 'on' || value === 'off' ? value : 'inherit'
+}
+
+function isRoomSummaryRevisionEnabled(room: any, globalEnabled: boolean): boolean {
+  const mode = normalizeRoomSummaryRevisionMode(room?.jevSummaryRevisionMode)
+  if (mode === 'on') return true
+  if (mode === 'off') return false
+  return globalEnabled
+}
+
 export class GroupSummaryReviewService {
   private readonly sidecar
   constructor(
@@ -44,13 +62,18 @@ export class GroupSummaryReviewService {
       maxJevCalls: 2, maxGenerationCalls: 1,
       parsePolicy: (settings: JevSettings) => ({ enabled: settings.groupSummaryReviewEnabled,
         budgetMs: settings.groupSummaryReviewTimeoutMs, policy: { minConfidence: settings.groupSummaryReviewMinConfidence, revisionEnabled: settings.groupSummaryRevisionEnabled } }),
-      isStageEnabled: (settings, stage, request) => !(stage === 'revision_generate' || stage === 'reevaluate' || request?.revision)
-        || settings.groupSummaryRevisionEnabled,
+      isStageEnabled: (settings, stage, request) => {
+        if (!(stage === 'revision_generate' || stage === 'reevaluate' || request?.revision)) return true
+        const roomId = request?.record?.roomId || request?.revision?.expected?.roomId
+        const room = roomId ? this.storage.getRoom(roomId) : null
+        return isRoomSummaryRevisionEnabled(room, settings.groupSummaryRevisionEnabled)
+      },
       eligibility: () => ({ eligible: true }),
       readAuthority: async (ref, expected) => {
         const room = this.storage.getRoom(ref.object.id)
         const summary = this.storage.getRoomSummary(ref.object.id)
         if (!room || !summary) return { allowed: false, reason: 'object_deleted' }
+        if (normalizeRoomSummaryReviewMode(room.jevSummaryReviewMode) === 'off') return { allowed: false, reason: 'disabled' }
         if (String(room.summaryProfile || 'default') !== ref.profile) return { allowed: false, reason: 'profile_access_revoked' }
         const currentHash = summary.version === Number(expected.sourceKey.split(':').at(-1)) ? hashJevCanonical(summary.summary) : ''
         if (currentHash !== expected.sourceHash) return { allowed: false, reason: 'source_changed' }
@@ -67,6 +90,7 @@ export class GroupSummaryReviewService {
   schedule(input: CommittedGroupSummary): void {
     const room = this.storage.getRoom(input.summary.roomId)
     if (!room) return
+    if (normalizeRoomSummaryReviewMode(room.jevSummaryReviewMode) === 'off') return
     const sourceHash = hashJevCanonical(input.summary.summary)
     const state = { previous_summary: input.previous.summary, new_messages: input.messages.map(message => ({ ...message })), candidate_summary: input.summary.summary }
     const inputHash = hashJevCanonical({ version: 1, roomId: input.summary.roomId, sourceVersion: input.summary.version, state })
@@ -78,7 +102,10 @@ export class GroupSummaryReviewService {
         profile: String(room.summaryProfile || input.profile), object: { type: 'group-room', id: input.summary.roomId } },
       expected: { sourceKey: `${sourceKey}:${input.summary.version}`, sourceHash },
       run: async ctx => {
+        const startedAt = Date.now()
         const snapshot = await ctx.snapshot(); if (snapshot.kind !== 'completed') return
+        const currentRoom = this.storage.getRoom(input.summary.roomId)
+        if (!currentRoom || normalizeRoomSummaryReviewMode(currentRoom.jevSummaryReviewMode) === 'off') return
         const questions = Object.fromEntries(RULES.map(rule => [rule.id, noul(rule.prompt)]))
         const evaluated = await ctx.evaluate(snapshot.value, { state, questions }, task.expected)
         if (evaluated.kind !== 'completed') return
@@ -91,7 +118,8 @@ export class GroupSummaryReviewService {
         let decision: GroupSummaryReviewDecision = ruleResults.some(item => item.decision === 'needs_improvement') ? 'needs_improvement'
           : ruleResults.some(item => item.decision === 'unknown') ? 'unknown' : 'pass'
         let revision: { expected: { roomId: string; generation: number; version: number; summaryHash: string; anchor: string; turnCount: number }; nextText: string } | undefined
-        if (decision === 'needs_improvement' && snapshot.value.policy.revisionEnabled === true && this.revise) {
+        const revisionEnabled = isRoomSummaryRevisionEnabled(currentRoom, snapshot.value.policy.revisionEnabled === true)
+        if (decision === 'needs_improvement' && revisionEnabled && this.revise) {
           try {
             const generated = await ctx.generate(snapshot.value, task.expected, context => this.revise!(input, context))
             if (generated.kind !== 'completed') return
@@ -103,9 +131,12 @@ export class GroupSummaryReviewService {
                   const answer = reevaluated.value.answers[rule.id]
                   return answer?.type === 'noul' && typeof answer.noul === 'number' && answer.noul < threshold
                 })
-                if (revisionPasses) revision = { expected: { roomId: input.summary.roomId,
-                  generation: Number(room.summaryGeneration || 0), version: input.summary.version, summaryHash: sourceHash,
-                  anchor: input.summary.summaryThroughMessageId, turnCount: input.summary.summarizedTurnCount }, nextText: revised }
+                if (revisionPasses) {
+                  decision = 'pass'
+                  revision = { expected: { roomId: input.summary.roomId,
+                    generation: Number(currentRoom.summaryGeneration || 0), version: input.summary.version, summaryHash: sourceHash,
+                    anchor: input.summary.summaryThroughMessageId, turnCount: input.summary.summarizedTurnCount }, nextText: revised }
+                }
               }
             }
           } catch { /* optional revision preserves S0 */ }
@@ -113,7 +144,7 @@ export class GroupSummaryReviewService {
         const record: GroupSummaryReviewRecord = { id: randomUUID(), roomId: input.summary.roomId,
           sourceVersion: input.summary.version, sourceSummaryHash: sourceHash, sourceAnchor: input.summary.summaryThroughMessageId,
           sourceTurnCount: input.summary.summarizedTurnCount, inputHash, configHash: snapshot.value.configHash,
-          status: 'completed', decision, ruleResults, reasonCode: '', durationMs: 0, createdAt: Date.now(),
+          status: 'completed', decision, ruleResults, reasonCode: '', durationMs: Math.max(0, Date.now() - startedAt), createdAt: Date.now(),
           appliedRevisionVersion: revision ? input.summary.version + 1 : null }
         const stored = await ctx.apply(task.expected, { record, ...(revision ? { revision } : {}) })
         if (stored.kind === 'completed' && stored.value === true) this.notify?.(input.summary.roomId)

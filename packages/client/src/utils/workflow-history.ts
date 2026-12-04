@@ -8,6 +8,10 @@ export interface WorkflowEvidenceRow {
   evaluationId?: string
   consumed?: boolean
   status: string
+  nodeId?: string
+  sourceNodeId?: string
+  targetNodeId?: string
+  sessionId?: string
   iterationPath: string
   nodeTitle?: string
   sourceTitle?: string
@@ -166,6 +170,12 @@ function parseBusinessResult(value: unknown): Record<string, unknown> | null {
   }
 }
 
+const ACTUAL_NODE_STATUSES = new Set(['queued', 'running', 'pending_approval', 'completed'])
+
+export function workflowEvidenceNodeOpensSession(row: WorkflowEvidenceRow): boolean {
+  return row.kind === 'node' && Boolean(row.nodeId) && ACTUAL_NODE_STATUSES.has(row.status)
+}
+
 function businessReason(result: Record<string, unknown> | null): string | undefined {
   if (!result) return undefined
   const direct = boundedSummaryText(result.reason) || boundedSummaryText(result.root_cause) || boundedSummaryText(result.message) || boundedSummaryText(result.error)
@@ -194,11 +204,12 @@ export function buildWorkflowEvidenceRows(
     session => session.consumed_edge_evaluation_ids || [],
   ))
   const hasConsumptionEvidence = consumedEdgeEvaluationIds.size > 0
-  const exceptionalNodeStatuses = new Set(['failed', 'blocked', 'approval_rejected', 'canceled'])
+  const exceptionalNodeStatuses = new Set(['failed', 'blocked', 'approval_rejected', 'canceled', 'timed_out'])
   for (const node of currentEpochSessions) {
-    if (!exceptionalNodeStatuses.has(node.status)) continue
+    if (!ACTUAL_NODE_STATUSES.has(node.status) && !exceptionalNodeStatuses.has(node.status)) continue
     rows.push({
       kind: 'node', sequence: node.sequence, technicalId: node.execution_id, status: node.status,
+      nodeId: node.node_id, sessionId: node.session_id || undefined,
       nodeTitle: nodeTitle(node.node_id), error: node.error, iterationPath: formatIterationPath(node.iteration_path, loopTitles),
     })
   }
@@ -223,6 +234,7 @@ export function buildWorkflowEvidenceRows(
     const evaluationStatus = nonEmptyText(evaluation?.status)
     rows.push({
       kind: 'edge', sequence: edge.sequence, technicalId: edge.edge_id, status: edge.status,
+      sourceNodeId: edge.source_node_id, targetNodeId: edge.target_node_id,
       evaluationId: edge.id,
       consumed: edge.id && hasConsumptionEvidence
         ? consumedEdgeEvaluationIds.has(edge.id)
@@ -259,7 +271,22 @@ export function summarizeWorkflowEvidenceRows(rows: WorkflowEvidenceRow[]): Work
   const takenEdges = edgeRows.filter(row => row.consumed === true || (row.consumed === undefined && row.status === 'taken'))
   const notTakenEdges = edgeRows.filter(row => !takenEdges.includes(row))
   const nonEdgeRows = rows.filter(row => row.kind !== 'edge')
-  const actualPathEdges = takenEdges
+  const coveredNodeIds = new Set<string>()
+  for (const edge of takenEdges) {
+    if (edge.sourceNodeId) coveredNodeIds.add(edge.sourceNodeId)
+    if (edge.targetNodeId) coveredNodeIds.add(edge.targetNodeId)
+  }
+  const actualNodeRows = nonEdgeRows.filter(row => (
+    row.kind === 'node'
+    && ACTUAL_NODE_STATUSES.has(row.status)
+    && (!row.nodeId || !coveredNodeIds.has(row.nodeId))
+  ))
+  const supplementalRows = nonEdgeRows.filter(row => !(
+    row.kind === 'node' && ACTUAL_NODE_STATUSES.has(row.status)
+  ))
+  const actualPathEdges = [...actualNodeRows, ...takenEdges].sort((left, right) => (
+    left.sequence - right.sequence || left.kind.localeCompare(right.kind) || left.technicalId.localeCompare(right.technicalId)
+  ))
   const businessRow = takenEdges.find(row => row.businessDecision || row.businessGate || row.businessReason)
     || notTakenEdges.find(row => row.businessDecision || row.businessGate || row.businessReason)
     || nonEdgeRows.find(row => row.businessDecision || row.businessGate || row.businessReason)
@@ -270,8 +297,8 @@ export function summarizeWorkflowEvidenceRows(rows: WorkflowEvidenceRow[]): Work
     takenEdges,
     actualPathEdges,
     notTakenEdges,
-    supplementalRows: nonEdgeRows,
-    otherRows: [...notTakenEdges, ...nonEdgeRows],
+    supplementalRows,
+    otherRows: [...notTakenEdges, ...supplementalRows],
   }
 }
 

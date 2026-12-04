@@ -197,6 +197,16 @@
         "binding": "settings.groupLoopDetectionEnabled",
         "label": "jev.groupLoopDetectionEnabled"
       },
+      "groupMessageRoutingIncludeSummary": {
+        "control": "NSwitch",
+        "binding": "settings.groupMessageRoutingIncludeSummary",
+        "label": "jev.groupMessageRoutingIncludeSummary"
+      },
+      "groupMessageRoutingContextMessages": {
+        "control": "NInputNumber",
+        "binding": "settings.groupMessageRoutingContextMessages",
+        "label": "jev.groupMessageRoutingContextMessages"
+      },
       "ekkoComputerUseMatchEnabled": {
         "control": "NSwitch",
         "binding": "settings.ekkoComputerUseMatchEnabled",
@@ -495,6 +505,8 @@
         "groupMessageRoutingMode",
         "groupHandoffReviewEnabled",
         "groupLoopDetectionEnabled",
+        "groupMessageRoutingIncludeSummary",
+        "groupMessageRoutingContextMessages",
         "groupMessageRoutingTimeoutMs"
       ],
       "tests": []

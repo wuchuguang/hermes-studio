@@ -921,6 +921,155 @@
         }
       }
     },
+    "/api/auth/login-challenges": {
+      "get": {
+        "tags": [
+          "Auth"
+        ],
+        "summary": "Get login-challenges",
+        "description": "GET /api/auth/login-challenges",
+        "operationId": "listLoginChallenges",
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "description": "Not found"
+          }
+        }
+      }
+    },
+    "/api/auth/login-challenges/{id}/approve": {
+      "post": {
+        "tags": [
+          "Auth"
+        ],
+        "summary": "Create approve",
+        "description": "POST /api/auth/login-challenges/:id/approve",
+        "operationId": "approveLoginChallenge",
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          }
+        },
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ]
+      }
+    },
+    "/api/auth/login-challenges/{id}/deny": {
+      "post": {
+        "tags": [
+          "Auth"
+        ],
+        "summary": "Create deny",
+        "description": "POST /api/auth/login-challenges/:id/deny",
+        "operationId": "denyLoginChallenge",
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          }
+        },
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ]
+      }
+    },
+    "/api/auth/login-challenges/{id}/poll": {
+      "post": {
+        "tags": [
+          "Auth"
+        ],
+        "summary": "Create poll",
+        "description": "POST /api/auth/login-challenges/:id/poll",
+        "operationId": "pollLoginChallenge",
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          }
+        },
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ],
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "pollToken": {
+                    "type": "string"
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
     "/api/auth/mcu-login": {
       "post": {
         "tags": [
@@ -1036,6 +1185,132 @@
             "$ref": "#/components/responses/Unauthorized"
           }
         }
+      }
+    },
+    "/api/auth/refresh": {
+      "post": {
+        "tags": [
+          "Auth"
+        ],
+        "summary": "Create refresh",
+        "description": "POST /api/auth/refresh",
+        "operationId": "refreshLogin",
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "refreshToken": {
+                    "type": "string"
+                  }
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "/api/auth/sessions": {
+      "get": {
+        "tags": [
+          "Auth"
+        ],
+        "summary": "Get sessions",
+        "description": "GET /api/auth/sessions",
+        "operationId": "listWebSessions",
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "description": "Not found"
+          }
+        }
+      }
+    },
+    "/api/auth/sessions/revoke-others": {
+      "post": {
+        "tags": [
+          "Auth"
+        ],
+        "summary": "Create revoke-others",
+        "description": "POST /api/auth/sessions/revoke-others",
+        "operationId": "revokeOtherWebSessionsHandler",
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          }
+        }
+      }
+    },
+    "/api/auth/sessions/{id}": {
+      "delete": {
+        "tags": [
+          "Auth"
+        ],
+        "summary": "Delete :id",
+        "description": "DELETE /api/auth/sessions/:id",
+        "operationId": "revokeWebSessionHandler",
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          }
+        },
+        "parameters": [
+          {
+            "name": "id",
+            "in": "path",
+            "required": true,
+            "schema": {
+              "type": "string"
+            }
+          }
+        ]
       }
     },
     "/api/auth/setup": {
@@ -9867,6 +10142,84 @@
         }
       }
     },
+    "/api/hermes/model-capabilities": {
+      "get": {
+        "tags": [
+          "Models"
+        ],
+        "summary": "Get model-capabilities",
+        "description": "GET /api/hermes/model-capabilities",
+        "operationId": "getModelCapabilities",
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "description": "Not found"
+          }
+        },
+        "parameters": [
+          {
+            "name": "profile",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "string"
+              ]
+            }
+          }
+        ]
+      }
+    },
+    "/api/hermes/model-capabilities/refresh": {
+      "post": {
+        "tags": [
+          "Models"
+        ],
+        "summary": "Create refresh",
+        "description": "POST /api/hermes/model-capabilities/refresh",
+        "operationId": "refreshModelCapabilities",
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          }
+        },
+        "parameters": [
+          {
+            "name": "profile",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "string"
+              ]
+            }
+          }
+        ]
+      }
+    },
     "/api/hermes/model-context": {
       "get": {
         "tags": [
@@ -10814,6 +11167,44 @@
             }
           }
         ]
+      }
+    },
+    "/api/hermes/provider-enabled": {
+      "put": {
+        "tags": [
+          "Models"
+        ],
+        "summary": "Update provider-enabled",
+        "description": "PUT /api/hermes/provider-enabled",
+        "operationId": "setProviderEnabled",
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {},
+                "additionalProperties": true
+              }
+            }
+          }
+        }
       }
     },
     "/api/hermes/provider-models": {
@@ -16688,7 +17079,42 @@
                   "agentHandoffUnlimited": {
                     "type": "boolean"
                   },
+                  "jevRoutingMode": {
+                    "type": "string"
+                  },
+                  "jevSummaryReviewMode": {
+                    "type": "string"
+                  },
+                  "jevSummaryRevisionMode": {
+                    "type": "string"
+                  },
                   "name": {
+                    "type": "string"
+                  },
+                  "resetTokenBudget": {
+                    "type": "boolean"
+                  },
+                  "routingApiMode": {
+                    "type": "string"
+                  },
+                  "routingContextMessages": {
+                    "nullable": true,
+                    "type": "number"
+                  },
+                  "routingEngine": {
+                    "type": "string"
+                  },
+                  "routingIncludeSummary": {
+                    "nullable": true,
+                    "type": "boolean"
+                  },
+                  "routingModel": {
+                    "type": "string"
+                  },
+                  "routingProfile": {
+                    "type": "string"
+                  },
+                  "routingProvider": {
                     "type": "string"
                   },
                   "summaryApiMode": {
@@ -16705,6 +17131,9 @@
                   },
                   "summaryProvider": {
                     "type": "string"
+                  },
+                  "tokenBudgetLimit": {
+                    "type": "number"
                   }
                 }
               }
@@ -19934,6 +20363,76 @@
           },
           "401": {
             "$ref": "#/components/responses/Unauthorized"
+          }
+        }
+      }
+    },
+    "/api/studio/me/hidden-chat-agents": {
+      "get": {
+        "tags": [
+          "Studio Agents"
+        ],
+        "summary": "List hidden-chat-agents",
+        "description": "GET /api/studio/me/hidden-chat-agents",
+        "operationId": "list",
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "description": "Not found"
+          }
+        }
+      },
+      "put": {
+        "tags": [
+          "Studio Agents"
+        ],
+        "summary": "Update hidden-chat-agents",
+        "description": "PUT /api/studio/me/hidden-chat-agents",
+        "operationId": "update",
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "400": {
+            "$ref": "#/components/responses/BadRequest"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          }
+        },
+        "requestBody": {
+          "required": true,
+          "content": {
+            "application/json": {
+              "schema": {
+                "type": "object",
+                "properties": {
+                  "agentId": {
+                    "type": "object",
+                    "additionalProperties": true
+                  },
+                  "hidden": {
+                    "type": "object",
+                    "additionalProperties": true
+                  }
+                }
+              }
+            }
           }
         }
       }
@@ -30453,6 +30952,56 @@
             "required": true,
             "schema": {
               "type": "string"
+            }
+          }
+        ]
+      }
+    },
+    "/api/studio/workspace/autocomplete": {
+      "get": {
+        "tags": [
+          "Sessions"
+        ],
+        "summary": "Get autocomplete",
+        "description": "GET /api/studio/workspace/autocomplete",
+        "operationId": "autocomplete",
+        "security": [
+          {
+            "BearerAuth": []
+          }
+        ],
+        "responses": {
+          "200": {
+            "description": "Success"
+          },
+          "401": {
+            "$ref": "#/components/responses/Unauthorized"
+          },
+          "404": {
+            "description": "Not found"
+          }
+        },
+        "parameters": [
+          {
+            "name": "limit",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "integer",
+              "enum": [
+                "string"
+              ]
+            }
+          },
+          {
+            "name": "q",
+            "in": "query",
+            "required": false,
+            "schema": {
+              "type": "string",
+              "enum": [
+                "string"
+              ]
             }
           }
         ]

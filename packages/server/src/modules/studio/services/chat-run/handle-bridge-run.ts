@@ -5,6 +5,8 @@ import { requirePersonWorkspace } from '../person/workspace'
 import { completeRunUsage } from '../../repositories/run-usage-store'
 import { hermesStudioMcpCapabilities } from './studio-mcp'
 import { withTaskPlanTurnContext } from '../task-plan-runs'
+import { latestTaskPlan } from '../../repositories/task-plan-store'
+import { getSessionTasks } from '../../repositories/session-task-store'
 import { builtinAgentPermissionModes, isAgentPermissionMode, resolveEffectiveAgentPermissionMode, type AgentPermissionMode } from '../../contracts/agents/permission-mode'
 /**
  * CLI Bridge run handler — handles runs that use the agent bridge
@@ -806,7 +808,10 @@ async function handleBridgeRunImpl(
     const originalBridgeInput = isContentBlockArray(input)
       ? await convertContentBlocksForAgent(input)
       : input
-    const bridgeInput = withTaskPlanTurnContext(originalBridgeInput, data.task_plan_context_id, !data.background_delegation_id && !['group_chat', 'workflow', 'global_agent'].includes(data.session_source || data.source || ''))
+    const isScopedSession = !['group_chat', 'workflow', 'global_agent'].includes(data.session_source || data.source || '')
+    const previousPlan = isScopedSession && session_id ? latestTaskPlan(session_id) : undefined
+    const openSessionTasks = isScopedSession && session_id ? getSessionTasks(session_id) : undefined
+    const bridgeInput = withTaskPlanTurnContext(originalBridgeInput, data.task_plan_context_id, isScopedSession, previousPlan, openSessionTasks)
     const runMetadata: BridgeRunMetadata = {
       permissionMode,
       autonomous: data.autonomous === true,

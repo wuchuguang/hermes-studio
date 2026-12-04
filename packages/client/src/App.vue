@@ -35,13 +35,12 @@ import { useAppStore } from "@/stores/hermes/app";
 import { useProfilesStore } from "@/stores/hermes/profiles";
 import { usePersonPresenceStore } from '@/stores/hermes/person-presence';
 import { isStoredSuperAdmin } from "@/api/client";
-import {
-  useClientBuildRefresh,
-} from "@/composables/useClientBuildRefresh";
+import AppUpdateProgress from "@/components/common/AppUpdateProgress.vue";
 import {
   useDesktopRuntimeStatus,
 } from "@/composables/useDesktopRuntimeStatus";
 import AuthEventListener from "@/components/auth/AuthEventListener.vue";
+import LoginApprovalHost from "@/components/auth/LoginApprovalHost.vue";
 import { desktopBridge } from "@/utils/desktop-bridge";
 import { naiveLocaleFor } from "@/constants/naiveLocale";
 import { naiveRtlFor } from "@/constants/naiveRtl";
@@ -58,8 +57,6 @@ const MobileNavigationDrawer = defineAsyncComponent(
   async () => (await import("@/components/layout/MobileNavigationDrawer.vue")).default,
 );
 
-const { newBuildAvailable, reload: reloadForNewBuild } =
-  useClientBuildRefresh();
 const { desktopOffline } = useDesktopRuntimeStatus();
 const AppSidebar = defineAsyncComponent(
   async () => (await import("@/components/layout/AppSidebar.vue")).default,
@@ -356,6 +353,7 @@ useKeyboard();
       <PluginNotifications />
       <NavigationSettingsModal v-model:show="navigation.settingsOpen" />
       <AuthEventListener />
+      <LoginApprovalHost />
       <NDialogProvider>
         <NNotificationProvider>
           <router-view v-if="isDesktopPetRoute" />
@@ -407,15 +405,7 @@ useKeyboard();
                 @toggle="appStore.toggleSidebarCollapsed()"
               />
             </div>
-            <button
-              v-if="newBuildAvailable"
-              class="build-refresh-pill"
-              type="button"
-              @click="reloadForNewBuild"
-            >
-              {{ t("chat.buildRefreshAvailable") }} ·
-              {{ t("chat.buildRefreshReload") }}
-            </button>
+            <AppUpdateProgress />
             <div
               v-if="desktopOffline && !isLoginPage"
               class="desktop-offline-bar"
@@ -613,7 +603,7 @@ useKeyboard();
     background-color: var(--theme-content-bg, $bg-main-surface);
     border: var(--border-width, 1px) solid $border-color;
     border-radius: var(--radius-component, 14px);
-    box-shadow: 0 8px 24px rgba(0, 0, 0, 0.1);
+    box-shadow: 0 12px 32px rgba(var(--text-primary-rgb), 0.06);
   }
 }
 
@@ -1076,26 +1066,6 @@ useKeyboard();
   border-bottom: var(--border-width, 1px) solid #fde68a;
   text-align: center;
   line-height: var(--line-height, 1.4);
-}
-
-.build-refresh-pill {
-  position: fixed;
-  top: calc(env(safe-area-inset-top, 0px) + 10px);
-  right: 12px;
-  z-index: 3000;
-  border: none;
-  border-radius: 999px;
-  padding: 7px 14px;
-  font-size: 13px;
-  font-weight: 600;
-  color: #fff;
-  background: var(--accent, #3b82f6);
-  box-shadow: 0 4px 16px rgba(0, 0, 0, 0.25);
-  cursor: pointer;
-}
-
-.build-refresh-pill:active {
-  opacity: 0.85;
 }
 
 .desktop-offline-bar {

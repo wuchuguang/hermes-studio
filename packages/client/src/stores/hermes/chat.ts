@@ -1401,6 +1401,42 @@ function clearCodingAgentRuntimeCredentials(session?: Session | null) {
   session.apiKey = undefined
 }
 
+interface SessionModelSnapshot {
+  model?: string
+  provider?: string
+  apiMode?: ProviderApiMode
+  reasoningEffort?: string
+  baseUrl?: string
+  apiKey?: string
+}
+
+function snapshotSessionModel(session?: Session | null): SessionModelSnapshot | null {
+  if (!session) return null
+  return {
+    model: session.model,
+    provider: session.provider,
+    apiMode: session.apiMode,
+    reasoningEffort: session.reasoningEffort,
+    baseUrl: session.baseUrl,
+    apiKey: session.apiKey,
+  }
+}
+
+function applySessionModelFields(session: Session | null | undefined, snapshot: SessionModelSnapshot) {
+  if (!session) return
+  session.model = snapshot.model
+  session.provider = snapshot.provider
+  session.apiMode = snapshot.apiMode
+  session.reasoningEffort = snapshot.reasoningEffort
+}
+
+function restoreSessionModel(session: Session | null | undefined, snapshot: SessionModelSnapshot | null) {
+  if (!session || !snapshot) return
+  applySessionModelFields(session, snapshot)
+  session.baseUrl = snapshot.baseUrl
+  session.apiKey = snapshot.apiKey
+}
+
 function shouldPreserveRuntimeApiMode(session?: Session | null): boolean {
   return isProviderAgentSession(session) && session?.codingAgentMode !== 'global'
 }
@@ -1688,6 +1724,9 @@ function createChatState(scopedSessionId?: string) {
   const olderMessageLoads = new WeakMap<Session, object>()
   let activeSelectionSequence = 0
   const reasoningEffortWriteChains = new Map<string, Promise<boolean>>()
+  const sessionModelWriteChains = new Map<string, Promise<boolean>>()
+  const sessionModelWriteTokens = new Map<string, number>()
+  const sessionModelConfirmed = new Map<string, SessionModelSnapshot>()
   const reasoningEffortWriteTargets = new Map<string, { effort: string | undefined; model?: string }>()
   const reasoningEffortConfirmedValues = new Map<string, { effort: string | undefined; model?: string }>()
   const pushEnabledWriteChains = new Map<string, Promise<boolean>>()
@@ -2116,6 +2155,7 @@ function createChatState(scopedSessionId?: string) {
           }
           // Update scalar metadata in-place; never touch runtime/scroll state
           // (messages, loadedMessageCount, hasMoreBefore, contextTokens).
+          if (fresh.profile) existing.profile = fresh.profile
           existing.title = fresh.title
           existing.source = fresh.source
           existing.botType = fresh.botType
@@ -2382,6 +2422,9 @@ function createChatState(scopedSessionId?: string) {
           if (!target) {
             resolve()
             return
+          }
+          if (typeof data.profile === 'string' && data.profile.trim()) {
+            target.profile = data.profile.trim()
           }
           setSessionExternallyRunning(sessionId, !!data.external_running)
           if (data.isWorking) {
@@ -2671,42 +2714,71 @@ function createChatState(scopedSessionId?: string) {
     const session = target || activeTarget
     const isGlobalCodingAgent = session?.codingAgentMode === 'global' && isProviderAgentSession(session)
     if (isGlobalCodingAgent && !agentSupportsSessionModelSwitching(session.codingAgentId || session.agent || '')) return false
-    const previousProvider = String(target?.provider ?? activeTarget?.provider ?? '')
-    const nextProvider = isGlobalCodingAgent ? (previousProvider === 'global' ? 'global' : '') : (provider || '')
-    const shouldClearRuntimeCredentials = !isGlobalCodingAgent && previousProvider !== nextProvider && (
+    if (!sessionModelConfirmed.has(targetId)) {
+      const initial = snapshotSessionModel(session)
+      if (initial) sessionModelConfirmed.set(targetId, initial)
+    }
+    const persistedProvider = String(sessionModelConfirmed.get(targetId)?.provider ?? target?.provider ?? activeTarget?.provider ?? '')
+    const liveProvider = String(target?.provider ?? activeTarget?.provider ?? '')
+    const nextProvider = isGlobalCodingAgent ? (liveProvider === 'global' ? 'global' : '') : (provider || '')
+    const shouldClearRuntimeCredentials = !isGlobalCodingAgent && persistedProvider !== nextProvider && (
       isProviderAgentSession(target) || isProviderAgentSession(activeTarget)
     )
     const preservedApiMode = isGlobalCodingAgent
       ? undefined
-      : apiMode || (previousProvider === nextProvider
+      : apiMode || (liveProvider === nextProvider
         ? (shouldPreserveRuntimeApiMode(target) ? target?.apiMode : undefined) ||
           (shouldPreserveRuntimeApiMode(activeTarget) ? activeTarget?.apiMode : undefined)
         : undefined)
     const nextReasoningEffort = isGlobalCodingAgent ? (reasoningEffort || undefined) : undefined
+    const nextFields: SessionModelSnapshot = {
+      model: modelId,
+      provider: nextProvider,
+      apiMode: preservedApiMode,
+      reasoningEffort: nextReasoningEffort,
+      baseUrl: shouldClearRuntimeCredentials ? undefined : target?.baseUrl ?? activeTarget?.baseUrl,
+      apiKey: shouldClearRuntimeCredentials ? undefined : target?.apiKey ?? activeTarget?.apiKey,
+    }
+    applySessionModelFields(target, nextFields)
+    if (activeTarget && activeTarget !== target) applySessionModelFields(activeTarget, nextFields)
+    if (shouldClearRuntimeCredentials) {
+      clearCodingAgentRuntimeCredentials(target)
+      if (activeTarget && activeTarget !== target) clearCodingAgentRuntimeCredentials(activeTarget)
+    }
     const isLocalOnly = target?.isLocalOnly === true || activeTarget?.isLocalOnly === true
-    if (!isLocalOnly) {
+    if (isLocalOnly) {
+      sessionModelConfirmed.set(targetId, nextFields)
+      return true
+    }
+    const token = (sessionModelWriteTokens.get(targetId) || 0) + 1
+    sessionModelWriteTokens.set(targetId, token)
+    const previousWrite = sessionModelWriteChains.get(targetId) || Promise.resolve(true)
+    const write = previousWrite.catch(() => false).then(async () => {
       await reasoningEffortWriteChains.get(targetId)?.catch(() => false)
+      if (sessionModelWriteTokens.get(targetId) !== token) return false
       const ok = await setSessionModel(targetId, modelId, nextProvider, preservedApiMode, isGlobalCodingAgent ? (reasoningEffort ?? '') : undefined)
-      if (!ok) return false
+      if (ok) sessionModelConfirmed.set(targetId, nextFields)
+      if (sessionModelWriteTokens.get(targetId) !== token) return ok
+      if (!ok) {
+        const stable = sessionModelConfirmed.get(targetId) || null
+        restoreSessionModel(target, stable)
+        if (activeTarget && activeTarget !== target) restoreSessionModel(activeTarget, stable)
+        return false
+      }
+      return true
+    })
+    sessionModelWriteChains.set(targetId, write)
+    try {
+      return await write
+    } finally {
+      if (sessionModelWriteChains.get(targetId) === write) sessionModelWriteChains.delete(targetId)
     }
-    if (target) {
-      target.model = modelId
-      target.provider = nextProvider
-      target.apiMode = preservedApiMode
-      target.reasoningEffort = nextReasoningEffort
-      if (shouldClearRuntimeCredentials) clearCodingAgentRuntimeCredentials(target)
-    }
-    if (activeTarget) {
-      activeTarget.model = modelId
-      activeTarget.provider = nextProvider
-      activeTarget.apiMode = preservedApiMode
-      activeTarget.reasoningEffort = nextReasoningEffort
-      if (shouldClearRuntimeCredentials) clearCodingAgentRuntimeCredentials(activeTarget)
-    }
-    return true
   }
 
   function forgetSession(sessionId: string) {
+    sessionModelWriteTokens.delete(sessionId)
+    sessionModelWriteChains.delete(sessionId)
+    sessionModelConfirmed.delete(sessionId)
     setBackgroundPending(sessionId, 0)
     clearMessageReference(sessionId)
     clearSessionCompletedUnread(sessionId)
@@ -3634,6 +3706,59 @@ function createChatState(scopedSessionId?: string) {
     })
   }
 
+  function appendQueuedMessage(sessionId: string, messageId: string) {
+    if (!(queuedUserMessages.value.get(sessionId) || []).some(message => message.id === messageId)) return
+    getChatRunSocket(runtimeTransport())?.emit('append_queued_run', {
+      session_id: sessionId,
+      queue_id: messageId,
+    })
+  }
+
+  function appendToActiveRun(content: string) {
+    const text = content.trim()
+    if (!text) return
+    const sid = activeSessionId.value
+    if (!sid || !isStreaming.value) {
+      void sendMessage(text)
+      return
+    }
+    const socket = getChatRunSocket(runtimeTransport())
+    if (!socket?.connected) {
+      void sendMessage(text)
+      return
+    }
+    socket.emit('append_active_run', {
+      session_id: sid,
+      input: text,
+      queue_id: uid(),
+    })
+  }
+
+  function handleRunAppendedEvent(sid: string, evt: RunEvent) {
+    const sessionId = evt.session_id || sid
+    const queueId = typeof evt.queue_id === 'string' && evt.queue_id ? evt.queue_id : uid()
+    const content = typeof evt.content === 'string' ? evt.content : ''
+    dropQueuedUserMessage(sessionId, queueId)
+    if (!content.trim()) return
+    const msgs = getSessionMsgs(sessionId)
+    if (msgs.some(msg => msg.id === queueId)) return
+    addMessage(sessionId, {
+      id: queueId,
+      role: 'user',
+      content,
+      timestamp: typeof evt.timestamp === 'number' && Number.isFinite(evt.timestamp) ? evt.timestamp : Date.now(),
+    })
+  }
+
+  function handleRunAppendFailedEvent(sid: string, evt: RunEvent) {
+    const raw = evt as RunEvent & { fallback_to_send?: boolean; content?: string }
+    if (raw.fallback_to_send && typeof raw.content === 'string' && raw.content.trim()) {
+      if ((evt.session_id || sid) === activeSessionId.value) {
+        void sendMessage(raw.content)
+      }
+    }
+  }
+
   function replaceQueueInsertionState(sessionId: string, raw: ResumeSessionPayload['queueInsertion'] | RunEvent | null | undefined) {
     const nextMap = new Map(queueInsertionStates.value)
     const phase = raw?.phase
@@ -4352,6 +4477,14 @@ function createChatState(scopedSessionId?: string) {
         input = submittedContent
       }
 
+      let pendingModelWrite = sessionModelWriteChains.get(sid)
+      while (pendingModelWrite) {
+        await pendingModelWrite.catch(() => false)
+        if (generation !== runtimeGeneration || pendingAttachmentSend?.controller.signal.aborted) return
+        const nextModelWrite = sessionModelWriteChains.get(sid)
+        if (!nextModelWrite || nextModelWrite === pendingModelWrite) break
+        pendingModelWrite = nextModelWrite
+      }
       const appStore = useAppStore()
       await appStore.waitForModelsForRun()
       if (generation !== runtimeGeneration || pendingAttachmentSend?.controller.signal.aborted) return
@@ -4663,6 +4796,16 @@ function createChatState(scopedSessionId?: string) {
 
             case 'run.queue_insertion.updated': {
               handleQueueInsertionUpdated(evt)
+              break
+            }
+
+            case 'run.appended': {
+              handleRunAppendedEvent(sid, evt)
+              break
+            }
+
+            case 'run.append_failed': {
+              handleRunAppendFailedEvent(sid, evt)
               break
             }
 
@@ -5322,6 +5465,16 @@ function createChatState(scopedSessionId?: string) {
           break
         }
 
+        case 'run.appended': {
+          handleRunAppendedEvent(sid, evt)
+          break
+        }
+
+        case 'run.append_failed': {
+          handleRunAppendFailedEvent(sid, evt)
+          break
+        }
+
         case 'session.command': {
           handleSessionCommandEvent(evt)
           break
@@ -5863,6 +6016,8 @@ function createChatState(scopedSessionId?: string) {
       onSessionSettingsUpdated: applySessionSettingsUpdate,
       onRunQueued: (evt) => handleEvent(evt),
       onQueueInsertionUpdated: (evt) => handleEvent(evt),
+      onRunAppended: (evt) => handleEvent(evt),
+      onRunAppendFailed: (evt) => handleEvent(evt),
       onClarifyRequested: (evt) => handleEvent(evt),
       onClarifyResolved: (evt) => handleEvent(evt),
     })
@@ -6402,6 +6557,8 @@ function createChatState(scopedSessionId?: string) {
     stopSubagent,
     removeQueuedMessage,
     insertQueuedMessage,
+    appendQueuedMessage,
+    appendToActiveRun,
     setMessageReference,
     clearMessageReference,
     isLoadingSessions,

@@ -13,7 +13,9 @@ const PUBLIC_ASSET_FILES = new Set([
   'logo-original.png',
   'favicon.ico',
 ])
-const SHELL_REVALIDATE_FILES = new Set(['boot.js', 'manifest.webmanifest', 'sw.js'])
+// `asset-manifest.json` is the byte denominator of the update progress bar; a
+// stale copy would make progress lie, so it always revalidates (cheap 304).
+const SHELL_REVALIDATE_FILES = new Set(['boot.js', 'manifest.webmanifest', 'sw.js', 'asset-manifest.json'])
 
 export function getStaticCacheControl(relativePath: string): string | null {
   const normalizedPath = relativePath.replaceAll('\\', '/').replace(/^\.\//, '')

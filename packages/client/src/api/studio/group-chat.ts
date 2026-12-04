@@ -27,6 +27,18 @@ export interface RoomInfo {
     agentHandoffEnabled?: number
     agentHandoffMaxDepth?: number | null
     agentHandoffUnlimited?: number
+    jevSummaryReviewMode?: 'inherit' | 'off'
+    jevSummaryRevisionMode?: 'inherit' | 'on' | 'off'
+    jevRoutingMode?: 'inherit' | 'off' | 'suggest' | 'auto'
+    routingEngine?: 'auto' | 'jev' | 'llm'
+    routingProfile?: string
+    routingProvider?: string
+    routingModel?: string
+    routingApiMode?: string
+    routingIncludeSummary?: number | null
+    routingContextMessages?: number | null
+    tokenBudgetLimit?: number
+    tokenBudgetUsed?: number
     createdAt?: number
     lastActiveAt?: number
     agents?: RoomAgentSummary[]
@@ -62,6 +74,18 @@ export interface RoomConfigInput extends Partial<RoomSummaryConfig> {
     agentHandoffEnabled?: boolean
     agentHandoffMaxDepth?: number | null
     agentHandoffUnlimited?: boolean
+    jevSummaryReviewMode?: 'inherit' | 'off'
+    jevSummaryRevisionMode?: 'inherit' | 'on' | 'off'
+    jevRoutingMode?: 'inherit' | 'off' | 'suggest' | 'auto'
+    routingEngine?: 'auto' | 'jev' | 'llm'
+    routingProfile?: string
+    routingProvider?: string
+    routingModel?: string
+    routingApiMode?: string
+    routingIncludeSummary?: boolean | null
+    routingContextMessages?: number | null
+    tokenBudgetLimit?: number
+    resetTokenBudget?: boolean
 }
 
 export interface RoomSummaryState {
@@ -331,20 +355,19 @@ export function connectGroupChat(opts?: {
     if (socket) return socket
 
     const inviteCode = opts?.inviteCode?.trim() || ''
-    const token = inviteCode ? '' : getApiKey()
     const userId = opts?.userId || localStorage.getItem('gc_user_id') || generateUUID()
     if (!opts?.userId) localStorage.setItem('gc_user_id', userId)
 
     socket = io(socketEndpoint(getBaseUrlValue(), '/group-chat').url, {
     path: socketEndpoint(getBaseUrlValue(), '/group-chat').path,
-        auth: {
-            token: token || undefined,
+        auth: (callback) => callback({
+            token: inviteCode ? undefined : getApiKey() || undefined,
             userId,
             name: opts?.userName || localStorage.getItem('gc_user_name') || undefined,
             description: opts?.description || localStorage.getItem('gc_user_description') || undefined,
             authUserId: opts?.authUserId,
             inviteCode: inviteCode || undefined,
-        },
+        }),
         transports: ['websocket', 'polling'],
         reconnection: true,
         reconnectionAttempts: Infinity,

@@ -294,7 +294,7 @@ export class ContextEngine {
         // ── Path B: No snapshot — full context ───────────────
         const messageOnlyTokens = this.estimateTokensFromMessages(messages)
         meta.verbatimCount = total
-        const fullHistory = buildProjectedGroupChatHistory('', messages, { agentId: input.agentId, socketId: input.agentSocketId, name: input.agentName })
+        const fullHistory = buildProjectedGroupChatHistory('', messages, { agentId: input.agentId, socketId: input.agentSocketId, name: input.agentName, participantNames: input.memberNames })
         const totalTokens = await estimateFullContextTokens(fullHistory, messageOnlyTokens)
         logThresholdCheck('full', messageOnlyTokens, totalTokens)
 
@@ -390,7 +390,7 @@ export class ContextEngine {
         }
 
         // Compression failed — degrade
-        const history = buildProjectedGroupChatHistory('', messages, { agentId: input.agentId, socketId: input.agentSocketId, name: input.agentName })
+        const history = buildProjectedGroupChatHistory('', messages, { agentId: input.agentId, socketId: input.agentSocketId, name: input.agentName, participantNames: input.memberNames })
         this.trimToBudget(history, 0, config.maxHistoryTokens, 0, 1)
         meta.verbatimCount = history.length
         logger.warn({

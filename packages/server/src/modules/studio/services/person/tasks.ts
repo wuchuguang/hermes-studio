@@ -17,6 +17,7 @@ import { requirePersonSession } from '../../repositories/person-session-store'
 import { personRequirements } from '../../contracts/person-flow'
 import { advancePersonFlow, assertPersonTaskActor, plannedPersonFlow, stopPersonFlow } from './task-flow'
 import { getPersonFlow, assertPersonStage, assertPersonStageTask, linkPersonStageTask, personTaskStage } from '../../repositories/person-stage-store'
+import { createTaskWorktree, type TaskWorktreeInfo } from './workspace-worktree'
 
 const running = new Map<string, AbortController>()
 const stopping = new Map<string, Promise<void>>()
@@ -136,8 +137,29 @@ export async function applyPersonTask(userId: number, input: Record<string, unkn
     const task = getPersonTask(userId, String(input.task_id)), flow = personRequirements(task).flow
     if (flow?.steps[flow.index]) await validatePersonSelection(userId, JSON.parse(task.selection_json))
   }
-  const taskWorkspace = ['create','adopt'].includes(action) ? personTurnWorkspace(userId, targetSession, origin) : getPersonTask(userId, String(input.task_id)).workspace
+  let taskWorkspace = ['create','adopt'].includes(action) ? personTurnWorkspace(userId, targetSession, origin) : getPersonTask(userId, String(input.task_id)).workspace
   if (input.workspace && input.workspace !== taskWorkspace) throw personError('Task workspace is managed by Person settings')
+  let dependsOn: string[] | undefined
+  let milestone: string | undefined
+  let worktree: TaskWorktreeInfo | undefined
+  if (action === 'create') {
+    if (input.depends_on !== undefined) {
+      if (!Array.isArray(input.depends_on) || input.depends_on.length > 20) throw personError('depends_on must be an array of up to 20 task IDs')
+      const unique = [...new Set(input.depends_on.map(id => personText(id, 'depends_on item', 100)))]
+      for (const depId of unique) {
+        const dep = getPersonTask(userId, depId)
+        if (dep.session_id !== targetSession) throw personError('depends_on tasks must belong to the same conversation', 403)
+      }
+      if (unique.length) dependsOn = unique
+    }
+    if (input.milestone !== undefined && input.milestone !== '') {
+      milestone = personText(input.milestone, 'milestone', 100)
+    }
+    if (input.isolate_worktree === true) {
+      worktree = await createTaskWorktree(taskWorkspace, randomUUID())
+      taskWorkspace = worktree.path
+    }
+  }
   if(action==='record_acceptance' && boundTask) throw personError('Only the user-facing Bot can record acceptance',403)
   const decision=action==='record_acceptance' ? await prepareBotAcceptanceDecision(userId,getPersonTask(userId,String(input.task_id)),input,origin) : undefined
   const result = personOperation(userId, `task:${key}`, operationInput, () => {
@@ -154,6 +176,8 @@ export async function applyPersonTask(userId: number, input: Record<string, unkn
     if (action === 'adopt') {
       const task = adoptPersonGoal(userId, personText(input.task_id,'task_id',100),personRevision(input.expected_revision),selection!,taskWorkspace,personText(input.goal,'goal',8000),targetSession)
       personDb().prepare('UPDATE session_tasks SET requirements_json=? WHERE id=?').run(JSON.stringify({ ...personRequirements(task), ...plan, ...(acceptance ? { acceptance } : {}),
+        ...(dependsOn ? { depends_on: dependsOn } : {}), ...(milestone ? { milestone } : {}), ...(worktree ? { worktree } : {}),
+        ...(input.quiet_on_success === true ? { quiet_on_success: true } : {}),
         creator_session_id: requirePersonSession(userId, origin?.sessionId || targetSession).id }), task.id)
       savePersonTaskOrigin(userId, task.id, origin)
       const execution = input.start === false ? undefined : enqueuePersonExecution(getPersonTask(userId, task.id))
@@ -166,6 +190,8 @@ export async function applyPersonTask(userId: number, input: Record<string, unkn
         linkPersonStageTask(userId,task.id,origin.stage,targetSession)
       }
       personDb().prepare('UPDATE session_tasks SET requirements_json=? WHERE id=?').run(JSON.stringify({ ...personRequirements(task), ...plan, ...(acceptance ? { acceptance } : {}),
+        ...(dependsOn ? { depends_on: dependsOn } : {}), ...(milestone ? { milestone } : {}), ...(worktree ? { worktree } : {}),
+        ...(input.quiet_on_success === true ? { quiet_on_success: true } : {}),
         creator_session_id: requirePersonSession(userId, origin?.sessionId || targetSession).id }), task.id)
       savePersonTaskOrigin(userId, task.id, origin)
       const execution = input.start === false ? undefined : enqueuePersonExecution(getPersonTask(userId, task.id))

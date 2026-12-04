@@ -57,7 +57,7 @@ export const schedules = (ctx: Context) => handle(ctx, (id, body) => applyPerson
 export const answer = (ctx: Context) => handle(ctx, (id, body) => replyPersonQuestion(id, ctx.params.id, personRevision(body.expected_revision), personText(body.answer, 'answer', 4000)))
 export const memory = (ctx: Context) => handle(ctx, (id, body) => {
   if (body.forget !== true) throw personError('Save or correct memories through the Person conversation.')
-  return forgetPersonMemory(id, personText(body.id, 'id', 100), personRevision(body.expected_revision))
+  return forgetPersonMemory(id, personText(body.id, 'id', 200), personRevision(body.expected_revision))
 })
 
 export const conversations = (ctx: Context) => handle(ctx, id => personConversations(id, String(ctx.query.search || ''), Math.max(0, Number(ctx.query.offset) || 0)))

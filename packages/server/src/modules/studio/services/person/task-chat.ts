@@ -14,6 +14,7 @@ import { personRequirements } from '../../contracts/person-flow'
 import { assertPersonTaskActor } from './task-flow'
 import { assertPersonStage, assertPersonStageTask } from '../../repositories/person-stage-store'
 import { personTaskQueue } from './task-queue'
+import { TASK_FAILURE_CIRCUIT, consecutiveTaskFailures } from './task-circuit'
 import { resolve } from 'node:path'
 
 /** Hidden task conversations are account-owned, never shared by Profile. */
@@ -108,6 +109,10 @@ export async function continuePersonTask(userId: number, taskId: string, body: R
     if (current.execution_state === 'stopping' || current.redirect_state === 'cancelling') throw personError('Task is stopping; wait for acknowledgement', 409)
     if (Object.hasOwn(body, 'expected_execution_id') && body.expected_execution_id !== (current.execution_id || null)) throw personError('Execution changed; query the task again', 409)
     if (current.status === 'closed') throw personError('Reopen the task before continuing', 409)
+    const automaticRepair = automaticAcceptance(acceptance) && acceptance?.state === 'repair_required'
+    if (origin && !manualInput && !automaticRepair && consecutiveTaskFailures(current.id, current.requirements_revision) >= TASK_FAILURE_CIRCUIT) {
+      throw personError(`Task failed ${TASK_FAILURE_CIRCUIT} times in a row with the same requirements; inspect the last error (bot_tasks_query), fix the cause, or update/redirect the requirements before continuing`, 409)
+    }
     if (requirements.flow) personDb().prepare('UPDATE session_tasks SET requirements_json=? WHERE id=?').run(JSON.stringify(requirements), taskId)
     personDb().prepare("UPDATE session_tasks SET status='open',completion_evidence='',completed_at=NULL,revision=revision+1,updated_at=? WHERE id=?")
       .run(Date.now(), taskId)
@@ -116,7 +121,6 @@ export async function continuePersonTask(userId: number, taskId: string, body: R
     const target = body.execution_id ? getPersonExecution(userId, personText(body.execution_id, 'execution_id', 100)) : undefined
     if (target && target.task_id !== taskId) throw personError('Execution not found', 404)
     if (target && target.requirements_revision !== current.requirements_revision && target.session_id !== (current.execution_id ? getPersonExecution(userId,current.execution_id).session_id : undefined)) throw personError('This conversation was superseded; open the current task', 409)
-    const automaticRepair=automaticAcceptance(acceptance) && acceptance?.state==='repair_required'
     const execution = enqueuePersonExecution(next, automaticRepair ? getPersonExecution(userId,acceptance.execution_id).occurrence_id : null, input, true, target?.session_id)
     if (manualInput) savePersonManualFollowup(execution.id, manualInput)
     if (automaticRepair) {

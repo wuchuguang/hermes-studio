@@ -9,6 +9,7 @@ import PageLoading from '@/components/common/PageLoading.vue'
 import PageHeader from '@/components/layout/PageHeader.vue'
 import HeaderSidebarToggle from '@/components/layout/HeaderSidebarToggle.vue'
 import { AGENT_OPTIONS } from "@/utils/agent-options"
+import { filterVisibleAgentOptions, loadHiddenChatAgents, singleSelectableAgent } from '@/utils/hidden-chat-agents'
 import { computed, nextTick, onMounted, onUnmounted, ref, watch } from 'vue'
 import { NSpin, NButton, NCheckbox, NDrawer, NDrawerContent, NDropdown, NInput, NInputNumber, NModal, NPopconfirm, NSelect, NSpace, NTooltip, useMessage, type DropdownOption } from 'naive-ui'
 import {
@@ -26,7 +27,7 @@ import { MiniMap } from '@vue-flow/minimap'
 import { useI18n } from 'vue-i18n'
 import { useRoute } from 'vue-router'
 import { nextCodingAgentMode, workflowSavedAgentFields } from '@/utils/coding-agent-mode'
-import { buildWorkflowEvidenceRows, latestWorkflowNodeSession, workflowNodeSessionByExecution, summarizeWorkflowEvidenceRows, workflowEdgePlaybackState, type WorkflowEvidenceRow } from '@/utils/workflow-history'
+import { buildWorkflowEvidenceRows, latestWorkflowNodeSession, workflowNodeSessionByExecution, summarizeWorkflowEvidenceRows, workflowEdgePlaybackState, workflowEvidenceNodeOpensSession, type WorkflowEvidenceRow } from '@/utils/workflow-history'
 import { resolveWorkflowRunPageSwipe, type WorkflowRunPagerPage } from '@/utils/workflow-run-pager'
 import {
   normalizeWorkflowRunEdge,
@@ -60,7 +61,9 @@ import {
   SCHEDULE_MONTH_DAY_OPTIONS,
   type ScheduleFrequency,
 } from '@/utils/schedule-frequency'
-import { createConnectedAgentTransaction, type CanvasTransaction } from '@/utils/workflow-canvas'
+import { autoLayoutWorkflowNodes, createConnectedAgentTransaction, type CanvasTransaction } from '@/utils/workflow-canvas'
+import { useDefaultWorkspace } from '@/composables/useDefaultWorkspace'
+import StarIcon from '@/components/common/StarIcon.vue'
 import {
   createWorkflowAuthoringEdge,
   normalizeWorkflowHandleId,
@@ -150,9 +153,11 @@ const chatStore = useChatStore()
 const profilesStore = useProfilesStore()
 const message = useMessage()
 const {
-  nodes: canvasNodes, screenToFlowCoordinate, getViewport, setViewport, setNodes, setEdges, updateNodeInternals,
+  nodes: canvasNodes, screenToFlowCoordinate, getViewport, setViewport, fitView, setNodes, setEdges, updateNodeInternals,
   findNode, addSelectedNodes, removeSelectedElements,
 } = useVueFlow('hermes-workflow')
+const workspaceDirectories = useDefaultWorkspace()
+const { defaultWorkspaces: favoriteWorkspaces, recentWorkspaces } = workspaceDirectories
 const defaultViewport: WorkflowViewport = { x: 80, y: 80, zoom: 0.75 }
 const workflowBodyRef = ref<HTMLElement | null>(null)
 const workflowCanvasRef = ref<HTMLElement | null>(null)
@@ -170,10 +175,10 @@ const agentAvailabilitySnapshot = ref<AgentAvailabilitySnapshot | null>(null)
 const WORKFLOW_CHAT_PANEL_MIN_WIDTH = 360
 const WORKFLOW_CHAT_PANEL_DEFAULT_WIDTH = 560
 const WORKFLOW_CANVAS_MIN_WIDTH = 360
-const WORKFLOW_RUNS_PANEL_WIDTH = 280
+const WORKFLOW_RUNS_PANEL_WIDTH = 312
 const WORKFLOW_CHAT_PANEL_STORAGE_KEY = 'hermes.workflow.chatPanelWidth'
 const WORKFLOW_NODE_DEFAULT_WIDTH = 300
-const WORKFLOW_NODE_DEFAULT_HEIGHT = 550
+const WORKFLOW_NODE_DEFAULT_HEIGHT = 430
 
 interface WorkflowNode {
   id: string
@@ -335,6 +340,8 @@ watch(
 
 const workflowsLoading = ref(false)
 const workflowProfileFilter = ref<string | null>(null)
+const workflowSearchQuery = ref('')
+const workflowHasUnsavedChanges = ref(false)
 const createWorkflowDrawerVisible = ref(false)
 const createWorkflowName = ref('')
 const createWorkflowProfile = ref('default')
@@ -430,12 +437,16 @@ let workflowBudgetClock: number | null = null
 
 const workflowAgentDefinitions = computed(() => AGENT_OPTIONS.filter(option => agentSupportsSurface(option.value, 'workflow')))
 
-const agentOptions = computed<WorkflowSelectOption[]>(() => workflowAgentDefinitions.value.filter(option =>
-  isAgentAvailable(agentAvailabilitySnapshot.value, option.value),
-))
+const agentOptions = computed<WorkflowSelectOption[]>(() =>
+  filterVisibleAgentOptions(
+    workflowAgentDefinitions.value.filter(option =>
+      isAgentAvailable(agentAvailabilitySnapshot.value, option.value),
+    ),
+  ),
+)
 
 const firstAvailableWorkflowAgent = computed(() =>
-  agentOptions.value.find(option => !option.disabled)?.value || null,
+  singleSelectableAgent(agentOptions.value) || agentOptions.value.find(option => !option.disabled)?.value || null,
 )
 
 function workflowAgentDisplayName(agent: string): string {
@@ -755,9 +766,16 @@ const edgeEditorValueHelp = computed(() => {
 const workflows = ref<WorkflowDocument[]>([])
 
 const workflowList = computed(() => {
-  const filtered = workflowProfileFilter.value
-    ? workflows.value.filter(workflow => workflow.profile === workflowProfileFilter.value)
-    : workflows.value
+  const query = workflowSearchQuery.value.trim().toLowerCase()
+  const filtered = workflows.value.filter(workflow => {
+    if (workflowProfileFilter.value && workflow.profile !== workflowProfileFilter.value) return false
+    if (!query) return true
+    return (
+      workflow.name.toLowerCase().includes(query)
+      || workflow.profile.toLowerCase().includes(query)
+      || (workflow.workspace || '').toLowerCase().includes(query)
+    )
+  })
   return [...filtered].sort((a, b) => b.updatedAt - a.updatedAt)
 })
 
@@ -949,7 +967,7 @@ watch([agentOptions, modelGroups], () => {
   nodes.value = normalizeWorkflowRunNodeTargets(
     nodes.value,
     Boolean(selectedWorkflowRunId.value),
-    normalizeNodeModel,
+    normalizeNodeAgentAndModel,
   )
   refreshWorkflowNodeSkillOptions()
 })
@@ -1085,6 +1103,43 @@ function normalizeNodeModel(data: WorkflowAgentNodeData): Pick<WorkflowAgentNode
     model: fallbackGroup?.models[0] || '',
     apiMode: defaultApiMode(fallbackGroup?.provider || ''),
   }
+}
+
+function normalizeNodeAgentAndModel(data: WorkflowAgentNodeData): Partial<WorkflowAgentNodeData> {
+  if (!data.pluginAction) {
+    const onlyAgent = singleSelectableAgent(agentOptions.value)
+    if (onlyAgent && data.agent !== onlyAgent) {
+      const switched = nextCodingAgentMode({
+        previousAgent: data.agent,
+        nextAgent: onlyAgent,
+        agentMode: data.agentMode,
+        priorAgentMode: data.priorAgentMode,
+      })
+      const agentPatch: Partial<WorkflowAgentNodeData> = {
+        agent: onlyAgent,
+        agentMode: switched.agentMode,
+        priorAgentMode: switched.priorAgentMode,
+        agentPreset: undefined,
+        agentPresetReady: undefined,
+        skills: [],
+      }
+      const nextData = { ...data, ...agentPatch }
+      if (nextData.agentMode === 'global') {
+        return {
+          ...agentPatch,
+          provider: '',
+          model: '',
+          reasoningEffort: 'default',
+        }
+      }
+      return {
+        ...agentPatch,
+        ...normalizeNodeModel({ ...nextData, provider: '', model: '' }),
+        reasoningEffort: 'default',
+      }
+    }
+  }
+  return normalizeNodeModel(data)
 }
 
 function cloneWorkflowNodes(source: WorkflowNode[], options: { resetRuntime?: boolean } = {}): WorkflowNode[] {
@@ -1275,7 +1330,12 @@ async function openWorkflowNotificationTarget() {
 
 async function initializeWorkflowPage() {
   try {
-    await Promise.all([profilesStore.fetchProfiles(), appStore.loadModels(), refreshAgentAvailability()])
+    await Promise.all([
+      profilesStore.fetchProfiles(),
+      appStore.loadModels(),
+      refreshAgentAvailability(),
+      loadHiddenChatAgents().catch(() => {}),
+    ])
     if (pageDisposed) return
     createWorkflowProfile.value = defaultWorkflowProfile.value
     removeWorkflowStatusListener = onWorkflowStatusUpdated(handleWorkflowRuntimeStatus)
@@ -1421,7 +1481,18 @@ function workflowEvidenceRowKey(row: WorkflowEvidenceRow): string {
 }
 
 function workflowEvidencePathUsed(row: WorkflowEvidenceRow): boolean {
+  if (workflowEvidenceNodeOpensSession(row)) return true
   return row.consumed === true || (row.consumed === undefined && row.status === 'taken')
+}
+
+function openWorkflowEvidenceNodeSession(row: WorkflowEvidenceRow): void {
+  if (!row.nodeId) return
+  const sessions = selectedWorkflowRun.value?.node_sessions || []
+  const session = sessions.find(item => (
+    item.node_id === row.nodeId
+    && (row.sessionId ? item.session_id === row.sessionId : item.execution_id === row.technicalId)
+  ))
+  void openWorkflowNodeSession(row.nodeId, session)
 }
 
 function workflowActualPathText(): string {
@@ -1556,6 +1627,14 @@ function workflowEvidenceDescription(row: WorkflowEvidenceRow): string {
             ? 'finished'
             : null
     return exit ? t(`workflow.evidence.loopOutcomes.${exit}`) : workflowEvidenceStatusLabel(row)
+  }
+  if (row.kind === 'node') {
+    if (row.error) return row.error
+    if (row.status === 'completed') return t('workflow.evidence.nodeCompleted')
+    if (row.status === 'queued' || row.status === 'running' || row.status === 'pending_approval') {
+      return t('workflow.evidence.nodeInProgress')
+    }
+    return t('workflow.evidence.exceptionalNode')
   }
   return row.error || t('workflow.evidence.exceptionalNode')
 }
@@ -2358,9 +2437,52 @@ async function handleWorkflowDelete(workflowId: string) {
   }
 }
 
+function workspaceFolderName(path: string | null | undefined): string {
+  const normalized = String(path || '').trim().replace(/\\/g, '/')
+  if (!normalized) return ''
+  return normalized.split('/').filter(Boolean).pop() || normalized
+}
+
+const workspacePickerFavorite = computed(() => Boolean(
+  workspacePickerValue.value && workspaceDirectories.isDefaultWorkspace(workspacePickerValue.value),
+))
+
+const createWorkflowWorkspaceFavorite = computed(() => Boolean(
+  createWorkflowWorkspace.value && workspaceDirectories.isDefaultWorkspace(createWorkflowWorkspace.value),
+))
+
+async function toggleWorkspacePickerFavorite() {
+  const path = workspacePickerValue.value?.trim()
+  if (!path) return
+  try {
+    await workspaceDirectories.toggleDefaultWorkspace(path)
+  } catch {
+    message.error(t('chat.workspaceSetFailed'))
+  }
+}
+
+async function toggleCreateWorkflowWorkspaceFavorite() {
+  const path = createWorkflowWorkspace.value?.trim()
+  if (!path) return
+  try {
+    await workspaceDirectories.toggleDefaultWorkspace(path)
+  } catch {
+    message.error(t('chat.workspaceSetFailed'))
+  }
+}
+
+function confirmWorkspacePicker() {
+  const path = workspacePickerValue.value?.trim()
+  if (path) {
+    void workspaceDirectories.recordWorkspaceUsage(path).catch(() => {})
+  }
+  workspaceModalVisible.value = false
+}
+
 function openWorkspacePicker(target: 'active' | 'create') {
   workspacePickerTarget.value = target
   workspaceModalVisible.value = true
+  void workspaceDirectories.init().catch(() => {})
 }
 
 function clearWorkspacePicker() {
@@ -2369,6 +2491,7 @@ function clearWorkspacePicker() {
 
 function syncActiveWorkflow() {
   if (applyingWorkflow || selectedWorkflowRunId.value) return
+  workflowHasUnsavedChanges.value = true
   workflows.value = workflows.value.map(workflow => (
     workflow.id === activeWorkflowId.value
       ? {
@@ -2400,11 +2523,14 @@ async function applyWorkflow(
     workflowName.value = workflow.name
     workflowWorkspace.value = workflow.workspace
     const runtimeStatus = workflowCanvasRuntimeStatus(workflow.id)
+    const onlyAgent = singleSelectableAgent(agentOptions.value)
     nodes.value = cloneWorkflowNodes(workflow.nodes, { resetRuntime: options.resetRuntime }).map<WorkflowNode>(node => ({
       ...node,
       data: withRuntimeNodeData({
         ...node.data,
-        ...(node.data.provider === 'moa' ? normalizeNodeModel(node.data) : {}),
+        ...(!node.data.pluginAction && onlyAgent && node.data.agent !== onlyAgent
+          ? normalizeNodeAgentAndModel(node.data)
+          : node.data.provider === 'moa' ? normalizeNodeModel(node.data) : {}),
         status: options.resetRuntime ? 'idle' : workflowNodeStatusFromRuntime(runtimeStatus, node.id),
         statusError: options.resetRuntime ? null : workflowNodeErrorFromRuntime(runtimeStatus, node.id),
         readonly: false,
@@ -2417,6 +2543,7 @@ async function applyWorkflow(
     await setViewport(workflow.viewport, { duration: 0 })
     if (pageDisposed || selection !== workflowSelectionSequence) return
     applyingWorkflow = false
+    workflowHasUnsavedChanges.value = false
     await Promise.all([ensureSkillOptionsForVisibleNodes(), loadWorkflowRuns(workflow.id)])
     if (closeMobile && isMobile.value) showWorkflowSidebar.value = false
   } finally {
@@ -2517,6 +2644,7 @@ function openCreateWorkflowDrawer() {
   createWorkflowProfile.value = defaultWorkflowProfile.value
   createWorkflowWorkspace.value = null
   createWorkflowDrawerVisible.value = true
+  void workspaceDirectories.init().catch(() => {})
   if (profilesStore.profiles.length === 0) void profilesStore.fetchProfiles()
 }
 
@@ -2690,6 +2818,7 @@ async function saveActiveWorkflow(options: { quiet?: boolean } = {}): Promise<bo
         ? { ...savedWorkflow, updatedAt: previous?.updatedAt ?? savedWorkflow.updatedAt }
         : workflow
     ))
+    workflowHasUnsavedChanges.value = false
     if (!options.quiet) message.success(t('common.saved'))
     return true
   } catch (err: any) {
@@ -2949,6 +3078,10 @@ async function handleConnectEnd(event?: MouseEvent | TouchEvent) {
   const touch = 'changedTouches' in event ? event.changedTouches[0] : null
   const clientX = touch?.clientX ?? ('clientX' in event ? event.clientX : 0)
   const clientY = touch?.clientY ?? ('clientY' in event ? event.clientY : 0)
+  if (!firstAvailableWorkflowAgent.value) {
+    message.warning(t('codingAgents.notInstalled'))
+    return
+  }
   const nodeId = `agent-${nextNodeIndex.value}`
   const position = screenToFlowCoordinate({ x: clientX, y: clientY })
   const node = makeNode(nodeId, t('workflow.newNodeTitle', { count: nextNodeIndex.value }), position)
@@ -2985,12 +3118,37 @@ function undoLastCanvasTransaction() {
 }
 
 function handleWorkflowUndoShortcut(event: KeyboardEvent) {
-  if (event.defaultPrevented || !event.ctrlKey || event.metaKey || event.altKey || event.shiftKey || event.key.toLowerCase() !== 'z') return
+  if (event.defaultPrevented) return
+  if ((event.metaKey || event.ctrlKey) && !event.altKey && !event.shiftKey && event.key.toLowerCase() === 's') {
+    if (!activeWorkflowId.value || selectedWorkflowRunId.value || workflowRunPagerModalOpen.value) return
+    event.preventDefault()
+    void saveActiveWorkflow()
+    return
+  }
+  if (!event.ctrlKey || event.metaKey || event.altKey || event.shiftKey || event.key.toLowerCase() !== 'z') return
   const target = event.target instanceof Element ? event.target : null
   if (target?.closest('input, textarea, select, [contenteditable], [role="textbox"], [role="combobox"]')) return
   if (!lastCanvasTransaction.value || selectedWorkflowRunId.value) return
   event.preventDefault()
   undoLastCanvasTransaction()
+}
+
+async function autoLayoutActiveWorkflow() {
+  if (selectedWorkflowRunId.value || nodes.value.length === 0) return
+  const positions = autoLayoutWorkflowNodes(nodes.value, edges.value, {
+    defaultWidth: WORKFLOW_NODE_DEFAULT_WIDTH,
+    defaultHeight: WORKFLOW_NODE_DEFAULT_HEIGHT,
+  })
+  nodes.value = nodes.value.map(node => {
+    const nextPos = positions.get(node.id)
+    return nextPos ? { ...node, position: nextPos } : node
+  })
+  await nextTick()
+  await fitView({ padding: 0.2, duration: 260 })
+}
+
+function fitWorkflowCanvas() {
+  void fitView({ padding: 0.2, duration: 220 })
 }
 
 function deleteNode(nodeId: string) {
@@ -3235,7 +3393,7 @@ async function addAgentNode() {
     message.warning(t('workflow.actions.createWorkflowFirst'))
     return
   }
-  await refreshAgentAvailability()
+  await Promise.all([refreshAgentAvailability(), loadHiddenChatAgents().catch(() => {})])
   if (!firstAvailableWorkflowAgent.value) {
     message.warning(t('codingAgents.notInstalled'))
     return
@@ -3359,6 +3517,22 @@ function nodeColor(node: { data: WorkflowAgentNodeData }) {
           </div>
         </div>
       </div>
+      <div v-if="showWorkflowSidebar && workflows.length > 0" class="workflow-list-search">
+        <NInput
+          v-model:value="workflowSearchQuery"
+          size="small"
+          clearable
+          :placeholder="t('workflow.actions.searchPlaceholder')"
+          :aria-label="t('workflow.actions.searchPlaceholder')"
+        >
+          <template #prefix>
+            <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <circle cx="11" cy="11" r="7" />
+              <path d="m20 20-3.5-3.5" />
+            </svg>
+          </template>
+        </NInput>
+      </div>
       <div v-if="showWorkflowSidebar" class="workflow-list">
         <div v-if="workflowsLoading" class="workflow-list-empty"><NSpin size="small" :description="t('common.loading')" /></div>
         <div v-else-if="workflowList.length === 0" class="workflow-list-empty">{{ t('common.noData') }}</div>
@@ -3427,148 +3601,174 @@ function nodeColor(node: { data: WorkflowAgentNodeData }) {
             @toggle="showWorkflowSidebar = !showWorkflowSidebar"
           />
           <div class="header-workflow-meta">
-            <span class="header-workflow-title">{{ workflowName }}</span>
+            <span class="header-workflow-title" :title="workflowName">{{ workflowName }}</span>
+            <span
+              v-if="workflowHasUnsavedChanges && activeWorkflowId && !selectedWorkflowRunId"
+              class="header-unsaved-badge"
+              :title="t('workflow.actions.unsaved')"
+            >
+              <span class="header-unsaved-dot" aria-hidden="true" />
+              <span>{{ t('workflow.actions.unsaved') }}</span>
+            </span>
           </div>
+          <NTooltip v-if="activeWorkflowId" trigger="hover">
+            <template #trigger>
+              <button
+                type="button"
+                class="header-workspace-button"
+                :class="{ 'has-workspace': Boolean(workflowWorkspace) }"
+                :aria-label="t('workflow.workspace.select')"
+                @click="openWorkspacePicker('active')"
+              >
+                <svg class="header-workspace-icon" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M3 7a2 2 0 0 1 2-2h5l2 2h7a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z" />
+                </svg>
+                <span class="header-workspace-label">{{ workspaceFolderName(workflowWorkspace) || t('workflow.workspace.select') }}</span>
+              </button>
+            </template>
+            {{ workflowWorkspace || t('workflow.workspace.select') }}
+          </NTooltip>
         </div>
         <div class="header-actions">
-          <NButton
-            class="header-workspace-button"
-            quaternary
-            size="small"
-            circle
-            :title="workflowWorkspace || t('workflow.workspace.select')"
-            :aria-label="t('workflow.workspace.select')"
-            @click="openWorkspacePicker('active')"
-          >
-            <template #icon>
-              <svg width="18" height="18" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.5" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                <path d="M3 7a2 2 0 0 1 2-2h5l2 2h7a2 2 0 0 1 2 2v8a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2z" />
-              </svg>
-            </template>
-          </NButton>
-          <NTooltip trigger="hover">
-            <template #trigger>
-              <NButton
-                quaternary
-                size="small"
-                circle
-                :aria-label="showWorkflowRunsPanel ? t('workflow.runs.hide') : t('workflow.runs.show')"
-                @click="toggleWorkflowRunsPanel"
-              >
-                <template #icon>
-                  <svg v-if="showWorkflowRunsPanel" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                    <rect x="3" y="4" width="18" height="16" rx="2" />
-                    <path d="M15 4v16" />
-                    <path d="M8 9h4" />
-                    <path d="M8 13h4" />
-                  </svg>
-                  <svg v-else width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                    <rect x="3" y="4" width="18" height="16" rx="2" />
-                    <path d="M9 4v16" />
-                    <path d="M13 9h4" />
-                    <path d="M13 13h4" />
-                  </svg>
-                </template>
-              </NButton>
-            </template>
-            {{ showWorkflowRunsPanel ? t('workflow.runs.hide') : t('workflow.runs.show') }}
-          </NTooltip>
-          <NTooltip v-if="!selectedWorkflowRunId" trigger="hover">
-            <template #trigger>
-              <NButton quaternary size="small" circle :disabled="!activeWorkflowId" :aria-label="t('workflow.schedule.manage')" @click="openWorkflowScheduleModal">
-                <template #icon>
-                  <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                    <circle cx="12" cy="12" r="8" /><path d="M12 8v4l3 2" />
-                  </svg>
-                </template>
-              </NButton>
-            </template>
-            {{ t('workflow.schedule.manage') }}
-          </NTooltip>
-                    <input ref="workflowImportInputRef" class="workflow-import-input" type="file" accept="application/json,.json" @change="handleWorkflowImport" />
-          <NTooltip v-if="!selectedWorkflowRunId" trigger="hover">
-            <template #trigger>
-              <NButton quaternary size="small" circle :aria-label="t('workflow.actions.importWorkflow')" @click="openWorkflowImport">
-                <template #icon>
-                  <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                    <path d="M12 16V5" />
-                    <path d="m8 9 4-4 4 4" />
-                    <path d="M5 15v4h14v-4" />
-                  </svg>
-                </template>
-              </NButton>
-            </template>
-            {{ t('workflow.actions.importWorkflow') }}
-          </NTooltip>
-          <NTooltip v-if="!selectedWorkflowRunId" trigger="hover">
-            <template #trigger>
-              <NButton quaternary size="small" circle :disabled="!activeWorkflowId" :aria-label="t('workflow.actions.exportWorkflow')" @click="exportActiveWorkflow">
-                <template #icon>
-                  <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                    <path d="M12 3v11" />
-                    <path d="m8 10 4 4 4-4" />
-                    <path d="M5 15v4h14v-4" />
-                  </svg>
-                </template>
-              </NButton>
-            </template>
-            {{ t('workflow.actions.exportWorkflow') }}
-          </NTooltip>
-          <NTooltip v-if="!selectedWorkflowRunId" trigger="hover">
-            <template #trigger>
-              <NButton quaternary size="small" circle :aria-label="t('workflow.actions.addNode')" @click="addAgentNode">
-                <template #icon>
-                  <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" aria-hidden="true">
-                    <line x1="12" y1="5" x2="12" y2="19" />
-                    <line x1="5" y1="12" x2="19" y2="12" />
-                  </svg>
-                </template>
-              </NButton>
-            </template>
-            {{ t('workflow.actions.addNode') }}
-          </NTooltip>
-          <NTooltip v-if="!selectedWorkflowRunId" trigger="hover">
-            <template #trigger>
-              <NButton
-                quaternary
-                size="small"
-                circle
-                :loading="savingWorkflow"
-                :disabled="!activeWorkflowId || executingWorkflow"
-                :aria-label="t('common.save')"
-                @click="() => saveActiveWorkflow()"
-              >
-                <template #icon>
-                  <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
-                    <path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z" />
-                    <path d="M17 21v-8H7v8" />
-                    <path d="M7 3v5h8" />
-                  </svg>
-                </template>
-              </NButton>
-            </template>
-            {{ t('common.save') }}
-          </NTooltip>
-          <NTooltip v-if="!selectedWorkflowRunId" trigger="hover">
-            <template #trigger>
-              <NButton
-                quaternary
-                size="small"
-                circle
-                :loading="executingWorkflow"
-                :disabled="!activeWorkflowId || savingWorkflow"
-                :aria-label="t('workflow.actions.startExecution')"
-                @click="startWorkflowExecution"
-              >
-                <template #icon>
-                  <svg width="15" height="15" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
-                    <path d="M8 5v14l11-7z" />
-                  </svg>
-                </template>
-              </NButton>
-            </template>
-            {{ t('workflow.actions.startExecution') }}
-          </NTooltip>
+          <div class="header-actions-secondary">
+            <NTooltip trigger="hover">
+              <template #trigger>
+                <NButton
+                  quaternary
+                  size="small"
+                  circle
+                  :type="showWorkflowRunsPanel ? 'primary' : 'default'"
+                  :aria-label="showWorkflowRunsPanel ? t('workflow.runs.hide') : t('workflow.runs.show')"
+                  @click="toggleWorkflowRunsPanel"
+                >
+                  <template #icon>
+                    <svg v-if="showWorkflowRunsPanel" width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                      <rect x="3" y="4" width="18" height="16" rx="2" />
+                      <path d="M15 4v16" />
+                      <path d="M8 9h4" />
+                      <path d="M8 13h4" />
+                    </svg>
+                    <svg v-else width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                      <rect x="3" y="4" width="18" height="16" rx="2" />
+                      <path d="M9 4v16" />
+                      <path d="M13 9h4" />
+                      <path d="M13 13h4" />
+                    </svg>
+                  </template>
+                </NButton>
+              </template>
+              {{ showWorkflowRunsPanel ? t('workflow.runs.hide') : t('workflow.runs.show') }}
+            </NTooltip>
+            <NTooltip v-if="!selectedWorkflowRunId" trigger="hover">
+              <template #trigger>
+                <NButton quaternary size="small" circle :disabled="!activeWorkflowId" :aria-label="t('workflow.schedule.manage')" @click="openWorkflowScheduleModal">
+                  <template #icon>
+                    <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                      <circle cx="12" cy="12" r="8" /><path d="M12 8v4l3 2" />
+                    </svg>
+                  </template>
+                </NButton>
+              </template>
+              {{ t('workflow.schedule.manage') }}
+            </NTooltip>
+            <input ref="workflowImportInputRef" class="workflow-import-input" type="file" accept="application/json,.json" @change="handleWorkflowImport" />
+            <NTooltip v-if="!selectedWorkflowRunId" trigger="hover">
+              <template #trigger>
+                <NButton quaternary size="small" circle :aria-label="t('workflow.actions.importWorkflow')" @click="openWorkflowImport">
+                  <template #icon>
+                    <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                      <path d="M12 16V5" />
+                      <path d="m8 9 4-4 4 4" />
+                      <path d="M5 15v4h14v-4" />
+                    </svg>
+                  </template>
+                </NButton>
+              </template>
+              {{ t('workflow.actions.importWorkflow') }}
+            </NTooltip>
+            <NTooltip v-if="!selectedWorkflowRunId" trigger="hover">
+              <template #trigger>
+                <NButton quaternary size="small" circle :disabled="!activeWorkflowId" :aria-label="t('workflow.actions.exportWorkflow')" @click="exportActiveWorkflow">
+                  <template #icon>
+                    <svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                      <path d="M12 3v11" />
+                      <path d="m8 10 4 4 4-4" />
+                      <path d="M5 15v4h14v-4" />
+                    </svg>
+                  </template>
+                </NButton>
+              </template>
+              {{ t('workflow.actions.exportWorkflow') }}
+            </NTooltip>
+          </div>
+          <span v-if="!selectedWorkflowRunId" class="header-actions-divider" aria-hidden="true" />
+          <div v-if="!selectedWorkflowRunId" class="header-actions-primary">
+            <NTooltip trigger="hover">
+              <template #trigger>
+                <NButton
+                  secondary
+                  size="small"
+                  class="header-action-btn"
+                  :aria-label="t('workflow.actions.addNode')"
+                  @click="addAgentNode"
+                >
+                  <template #icon>
+                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.1" aria-hidden="true">
+                      <line x1="12" y1="5" x2="12" y2="19" />
+                      <line x1="5" y1="12" x2="19" y2="12" />
+                    </svg>
+                  </template>
+                  <span class="header-action-label">{{ t('workflow.actions.addNode') }}</span>
+                </NButton>
+              </template>
+              {{ t('workflow.actions.addNode') }}
+            </NTooltip>
+            <NTooltip trigger="hover">
+              <template #trigger>
+                <NButton
+                  secondary
+                  size="small"
+                  class="header-action-btn"
+                  :class="{ 'is-dirty': workflowHasUnsavedChanges }"
+                  :loading="savingWorkflow"
+                  :disabled="!activeWorkflowId || executingWorkflow"
+                  :aria-label="t('common.save')"
+                  @click="() => saveActiveWorkflow()"
+                >
+                  <template #icon>
+                    <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                      <path d="M19 21H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11l5 5v11a2 2 0 0 1-2 2z" />
+                      <path d="M17 21v-8H7v8" />
+                      <path d="M7 3v5h8" />
+                    </svg>
+                  </template>
+                  <span class="header-action-label">{{ t('common.save') }}</span>
+                </NButton>
+              </template>
+              {{ t('common.save') }} (⌘S)
+            </NTooltip>
+            <NTooltip trigger="hover">
+              <template #trigger>
+                <NButton
+                  type="primary"
+                  size="small"
+                  class="header-action-btn"
+                  :loading="executingWorkflow"
+                  :disabled="!activeWorkflowId || savingWorkflow"
+                  :aria-label="t('workflow.actions.startExecution')"
+                  @click="startWorkflowExecution"
+                >
+                  <template #icon>
+                    <svg width="14" height="14" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true">
+                      <path d="M8 5v14l11-7z" />
+                    </svg>
+                  </template>
+                  <span class="header-action-label">{{ t('workflow.actions.startExecution') }}</span>
+                </NButton>
+              </template>
+              {{ t('workflow.actions.startExecution') }}
+            </NTooltip>
+          </div>
         </div>
       </header>
       </PageHeader>
@@ -3736,13 +3936,51 @@ function nodeColor(node: { data: WorkflowAgentNodeData }) {
       :title="t('workflow.workspace.title')"
       style="width: var(--studio-workspace-picker-width)"
     >
-      <FolderPicker v-model="workspacePickerValue" />
+      <div class="workflow-workspace-picker-body">
+        <div v-if="favoriteWorkspaces.length" class="workflow-workspace-shortcuts" :aria-label="t('chat.favoriteWorkspaces')" role="group">
+          <span class="workflow-workspace-shortcuts-label">{{ t('chat.favoriteWorkspaces') }}:</span>
+          <NButton
+            v-for="path in favoriteWorkspaces"
+            :key="path"
+            size="tiny"
+            :title="path"
+            :type="workspacePickerValue === path ? 'primary' : 'default'"
+            @click="workspacePickerValue = path"
+          >
+            {{ workspaceFolderName(path) }}
+          </NButton>
+        </div>
+        <FolderPicker
+          v-model="workspacePickerValue"
+          show-favorite
+          :favorite="workspacePickerFavorite"
+          :favorite-disabled="!workspacePickerValue"
+          :favorite-title="workspacePickerFavorite ? t('chat.workspaceUnfavorite') : t('chat.workspaceFavorite')"
+          @toggle-favorite="toggleWorkspacePickerFavorite"
+        />
+        <div v-if="recentWorkspaces.length" class="workflow-workspace-shortcuts" :aria-label="t('chat.workspaceRecent')" role="group">
+          <span class="workflow-workspace-shortcuts-label">{{ t('chat.workspaceRecent') }}:</span>
+          <NButton
+            v-for="entry in recentWorkspaces"
+            :key="entry.path"
+            size="tiny"
+            :title="entry.path"
+            :type="workspacePickerValue === entry.path ? 'primary' : 'default'"
+            @click="workspacePickerValue = entry.path"
+          >
+            <template v-if="workspaceDirectories.isDefaultWorkspace(entry.path)" #icon>
+              <StarIcon filled width="12" height="12" />
+            </template>
+            {{ workspaceFolderName(entry.path) }}
+          </NButton>
+        </div>
+      </div>
       <template #footer>
         <NSpace justify="end">
           <NButton @click="clearWorkspacePicker">
             {{ t('workflow.workspace.clear') }}
           </NButton>
-          <NButton type="primary" @click="workspaceModalVisible = false">
+          <NButton type="primary" @click="confirmWorkspacePicker">
             {{ t('common.confirm') }}
           </NButton>
         </NSpace>
@@ -3856,10 +4094,102 @@ function nodeColor(node: { data: WorkflowAgentNodeData }) {
           </template>
 
           <div
-            v-if="selectedWorkflowRun" class="workflow-run-snapshot-indicator"
+            v-if="selectedWorkflowRun"
+            class="workflow-run-snapshot-indicator"
             role="status"
           >
-            {{ t('workflow.runs.snapshotIndicator') }}
+            <span class="workflow-run-snapshot-dot" aria-hidden="true" />
+            <span>{{ t('workflow.runs.snapshotIndicator') }}</span>
+            <button
+              type="button"
+              class="workflow-run-snapshot-exit"
+              @click="clearSelectedWorkflowRun"
+            >
+              {{ t('workflow.actions.exitSnapshot') }}
+            </button>
+          </div>
+          <div
+            v-if="nodes.length > 0"
+            class="workflow-canvas-toolbar"
+            data-theme-surface="card"
+          >
+            <NTooltip v-if="!selectedWorkflowRunId" trigger="hover">
+              <template #trigger>
+                <button
+                  type="button"
+                  class="workflow-canvas-tool-btn"
+                  :aria-label="t('workflow.actions.autoLayout')"
+                  @click="autoLayoutActiveWorkflow"
+                >
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <rect x="3" y="4" width="6" height="6" rx="1" />
+                    <rect x="15" y="4" width="6" height="6" rx="1" />
+                    <rect x="15" y="14" width="6" height="6" rx="1" />
+                    <path d="M9 7h6" />
+                    <path d="M12 7v10h3" />
+                  </svg>
+                  <span>{{ t('workflow.actions.autoLayout') }}</span>
+                </button>
+              </template>
+              {{ t('workflow.actions.autoLayout') }}
+            </NTooltip>
+            <NTooltip trigger="hover">
+              <template #trigger>
+                <button
+                  type="button"
+                  class="workflow-canvas-tool-btn"
+                  :aria-label="t('workflow.actions.fitView')"
+                  @click="fitWorkflowCanvas"
+                >
+                  <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.9" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                    <path d="M4 9V5a1 1 0 0 1 1-1h4" />
+                    <path d="M20 9V5a1 1 0 0 0-1-1h-4" />
+                    <path d="M4 15v4a1 1 0 0 0 1 1h4" />
+                    <path d="M20 15v4a1 1 0 0 1-1 1h-4" />
+                  </svg>
+                  <span>{{ t('workflow.actions.fitView') }}</span>
+                </button>
+              </template>
+              {{ t('workflow.actions.fitView') }}
+            </NTooltip>
+          </div>
+          <div
+            v-if="!pageLoading && !activeWorkflowId"
+            class="workflow-canvas-empty"
+          >
+            <div class="workflow-canvas-empty-card" data-theme-surface="card">
+              <div class="workflow-canvas-empty-icon" aria-hidden="true">
+                <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+                  <rect x="3" y="4" width="7" height="6" rx="1.5" />
+                  <rect x="14" y="14" width="7" height="6" rx="1.5" />
+                  <path d="M10 7h3a2 2 0 0 1 2 2v5" />
+                </svg>
+              </div>
+              <h3>{{ t('workflow.empty.noWorkflowTitle') }}</h3>
+              <p>{{ t('workflow.empty.noWorkflowDesc') }}</p>
+              <NButton type="primary" size="small" @click="openCreateWorkflowDrawer">
+                {{ t('workflow.actions.newWorkflow') }}
+              </NButton>
+            </div>
+          </div>
+          <div
+            v-else-if="!pageLoading && activeWorkflowId && !selectedWorkflowRunId && nodes.length === 0"
+            class="workflow-canvas-empty"
+          >
+            <div class="workflow-canvas-empty-card" data-theme-surface="card">
+              <div class="workflow-canvas-empty-icon" aria-hidden="true">
+                <svg width="28" height="28" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.6" stroke-linecap="round" stroke-linejoin="round">
+                  <circle cx="12" cy="12" r="9" />
+                  <path d="M12 8v8" />
+                  <path d="M8 12h8" />
+                </svg>
+              </div>
+              <h3>{{ t('workflow.empty.noNodesTitle') }}</h3>
+              <p>{{ t('workflow.empty.noNodesDesc') }}</p>
+              <NButton type="primary" size="small" @click="addAgentNode">
+                {{ t('workflow.empty.addFirstNode') }}
+              </NButton>
+            </div>
           </div>
           <Background :gap="24" :size="1.2" color="var(--border-color)" />
           <MiniMap pannable zoomable :node-color="nodeColor" />
@@ -4024,6 +4354,15 @@ function nodeColor(node: { data: WorkflowAgentNodeData }) {
               </div>
               <p class="workflow-evidence-description">{{ workflowEvidenceRowDescription(row) }}</p>
               <button
+                v-if="workflowEvidenceNodeOpensSession(row)"
+                type="button"
+                class="workflow-evidence-detail-trigger"
+                @click="openWorkflowEvidenceNodeSession(row)"
+              >
+                {{ t('workflow.evidence.openNodeSession') }} <span aria-hidden="true">›</span>
+              </button>
+              <button
+                v-else
                 type="button"
                 class="workflow-evidence-detail-trigger"
                 @click="openWorkflowEvidenceDetail(row)"
@@ -4276,7 +4615,45 @@ function nodeColor(node: { data: WorkflowAgentNodeData }) {
           </label>
           <div class="workflow-field">
             <span class="workflow-field-label">{{ t('workflow.workspace.select') }}</span>
-            <FolderPicker v-model="createWorkflowWorkspace" />
+            <div class="workflow-workspace-picker-body">
+              <div v-if="favoriteWorkspaces.length" class="workflow-workspace-shortcuts" :aria-label="t('chat.favoriteWorkspaces')" role="group">
+                <span class="workflow-workspace-shortcuts-label">{{ t('chat.favoriteWorkspaces') }}:</span>
+                <NButton
+                  v-for="path in favoriteWorkspaces"
+                  :key="path"
+                  size="tiny"
+                  :title="path"
+                  :type="createWorkflowWorkspace === path ? 'primary' : 'default'"
+                  @click="createWorkflowWorkspace = path"
+                >
+                  {{ workspaceFolderName(path) }}
+                </NButton>
+              </div>
+              <FolderPicker
+                v-model="createWorkflowWorkspace"
+                show-favorite
+                :favorite="createWorkflowWorkspaceFavorite"
+                :favorite-disabled="!createWorkflowWorkspace"
+                :favorite-title="createWorkflowWorkspaceFavorite ? t('chat.workspaceUnfavorite') : t('chat.workspaceFavorite')"
+                @toggle-favorite="toggleCreateWorkflowWorkspaceFavorite"
+              />
+              <div v-if="recentWorkspaces.length" class="workflow-workspace-shortcuts" :aria-label="t('chat.workspaceRecent')" role="group">
+                <span class="workflow-workspace-shortcuts-label">{{ t('chat.workspaceRecent') }}:</span>
+                <NButton
+                  v-for="entry in recentWorkspaces"
+                  :key="entry.path"
+                  size="tiny"
+                  :title="entry.path"
+                  :type="createWorkflowWorkspace === entry.path ? 'primary' : 'default'"
+                  @click="createWorkflowWorkspace = entry.path"
+                >
+                  <template v-if="workspaceDirectories.isDefaultWorkspace(entry.path)" #icon>
+                    <StarIcon filled width="12" height="12" />
+                  </template>
+                  {{ workspaceFolderName(entry.path) }}
+                </NButton>
+              </div>
+            </div>
           </div>
         </div>
         <template #footer>
@@ -4399,6 +4776,11 @@ function nodeColor(node: { data: WorkflowAgentNodeData }) {
     height: 22px;
     min-height: 22px;
   }
+}
+
+.workflow-list-search {
+  flex-shrink: 0;
+  padding: 0 calc(10px * var(--spacing-scale, 1)) calc(8px * var(--spacing-scale, 1));
 }
 
 .workflow-list {
@@ -4754,7 +5136,7 @@ function nodeColor(node: { data: WorkflowAgentNodeData }) {
 .header-workflow-title {
   flex: 0 1 auto;
   min-width: 0;
-  max-width: min(520px, 52vw);
+  max-width: min(360px, 36vw);
   margin-inline-start: 10px;
   display: inline-flex;
   align-items: center;
@@ -4768,10 +5150,122 @@ function nodeColor(node: { data: WorkflowAgentNodeData }) {
   color: $text-primary;
 }
 
+.header-unsaved-badge {
+  flex: 0 0 auto;
+  display: inline-flex;
+  align-items: center;
+  gap: calc(5px * var(--spacing-scale, 1));
+  padding: 2px calc(8px * var(--spacing-scale, 1));
+  border-radius: 999px;
+  background: rgba(var(--warning-rgb), 0.14);
+  color: $warning;
+  font-size: calc(var(--font-size-base, 14px) * 11 / 14);
+  font-weight: 500;
+  white-space: nowrap;
+}
+
+.header-unsaved-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  background: $warning;
+}
+
+.header-workspace-button {
+  flex: 0 1 auto;
+  min-width: 0;
+  max-width: 220px;
+  display: inline-flex;
+  align-items: center;
+  gap: calc(6px * var(--spacing-scale, 1));
+  height: 28px;
+  padding: 0 calc(10px * var(--spacing-scale, 1));
+  border: var(--border-width, 1px) solid $border-light;
+  border-radius: 999px;
+  background: transparent;
+  color: $text-secondary;
+  font: inherit;
+  font-size: calc(var(--font-size-base, 14px) * 12 / 14);
+  cursor: pointer;
+  transition: border-color $transition-fast, color $transition-fast, background-color $transition-fast;
+
+  &:hover {
+    border-color: var(--accent-primary);
+    color: $text-primary;
+    background: rgba(var(--accent-primary-rgb), 0.06);
+  }
+
+  &.has-workspace {
+    color: $text-primary;
+    border-color: rgba(var(--accent-primary-rgb), 0.28);
+    background: rgba(var(--accent-primary-rgb), 0.06);
+  }
+}
+
+.header-workspace-icon {
+  flex: 0 0 auto;
+  color: var(--accent-primary);
+}
+
+.header-workspace-label {
+  min-width: 0;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .header-actions {
   display: flex;
   align-items: center;
   gap: calc(8px * var(--spacing-scale, 1));
+  flex-shrink: 0;
+}
+
+.header-actions-secondary,
+.header-actions-primary {
+  display: inline-flex;
+  align-items: center;
+  gap: calc(6px * var(--spacing-scale, 1));
+}
+
+.header-actions-divider {
+  width: 1px;
+  height: 18px;
+  background: $border-light;
+  flex-shrink: 0;
+}
+
+.header-action-btn.is-dirty {
+  box-shadow: 0 0 0 1px rgba(var(--warning-rgb), 0.45);
+}
+
+.workflow-workspace-picker-body {
+  display: flex;
+  flex-direction: column;
+  gap: calc(10px * var(--spacing-scale, 1));
+  max-height: 65vh;
+  overflow-y: auto;
+}
+
+.workflow-workspace-shortcuts {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: calc(6px * var(--spacing-scale, 1));
+  min-width: 0;
+  color: $text-secondary;
+  font-size: calc(var(--font-size-base, 14px) * 12 / 14);
+
+  :deep(.n-button__content) {
+    max-width: min(200px, 60vw);
+    overflow: hidden;
+    text-overflow: ellipsis;
+  }
+}
+
+.workflow-workspace-shortcuts-label {
+  flex-shrink: 0;
+  color: $text-muted;
 }
 
 .workflow-body {
@@ -4797,17 +5291,136 @@ function nodeColor(node: { data: WorkflowAgentNodeData }) {
   left: 50%;
   z-index: 8;
   transform: translateX(-50%);
-  pointer-events: none;
-  padding: calc(5px * var(--spacing-scale, 1)) calc(10px * var(--spacing-scale, 1));
+  pointer-events: auto;
+  display: inline-flex;
+  align-items: center;
+  gap: calc(8px * var(--spacing-scale, 1));
+  padding: calc(5px * var(--spacing-scale, 1)) calc(8px * var(--spacing-scale, 1)) calc(5px * var(--spacing-scale, 1)) calc(12px * var(--spacing-scale, 1));
   border: var(--border-width, 1px) solid rgba(var(--accent-info-rgb), 0.28);
   border-radius: 999px;
   background: var(--theme-card-bg, $bg-card);
   color: $text-secondary;
-  font-size: calc(var(--font-size-base, 14px) * 11 / 14);
+  font-size: calc(var(--font-size-base, 14px) * 12 / 14);
   line-height: var(--line-height, calc(var(--font-size-base, 14px) * 16 / 14));
   box-shadow: 0 2px 10px rgba(0, 0, 0, 0.08);
   backdrop-filter: blur(8px);
   white-space: nowrap;
+}
+
+.workflow-run-snapshot-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  background: var(--accent-info);
+  flex-shrink: 0;
+}
+
+.workflow-run-snapshot-exit {
+  border: var(--border-width, 1px) solid rgba(var(--accent-primary-rgb), 0.32);
+  border-radius: 999px;
+  padding: 2px calc(10px * var(--spacing-scale, 1));
+  background: rgba(var(--accent-primary-rgb), 0.1);
+  color: var(--accent-primary);
+  font: inherit;
+  font-size: calc(var(--font-size-base, 14px) * 11 / 14);
+  font-weight: 600;
+  cursor: pointer;
+  transition: background-color $transition-fast, border-color $transition-fast;
+
+  &:hover {
+    background: rgba(var(--accent-primary-rgb), 0.18);
+    border-color: var(--accent-primary);
+  }
+}
+
+.workflow-canvas-toolbar {
+  position: absolute;
+  bottom: 14px;
+  left: 50%;
+  z-index: 7;
+  transform: translateX(-50%);
+  display: inline-flex;
+  align-items: center;
+  gap: calc(4px * var(--spacing-scale, 1));
+  padding: calc(4px * var(--spacing-scale, 1));
+  border: var(--border-width, 1px) solid $border-color;
+  border-radius: 999px;
+  background: $bg-card;
+}
+
+.workflow-canvas-tool-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: calc(5px * var(--spacing-scale, 1));
+  height: 28px;
+  padding: 0 calc(10px * var(--spacing-scale, 1));
+  border: none;
+  border-radius: 999px;
+  background: transparent;
+  color: $text-secondary;
+  font: inherit;
+  font-size: calc(var(--font-size-base, 14px) * 12 / 14);
+  font-weight: 500;
+  cursor: pointer;
+  white-space: nowrap;
+  transition: background-color $transition-fast, color $transition-fast;
+
+  &:hover {
+    background: rgba(var(--accent-primary-rgb), 0.1);
+    color: $text-primary;
+  }
+}
+
+.workflow-canvas-empty {
+  position: absolute;
+  inset: 0;
+  z-index: 5;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: calc(24px * var(--spacing-scale, 1));
+  pointer-events: none;
+}
+
+.workflow-canvas-empty-card {
+  pointer-events: auto;
+  max-width: 360px;
+  width: 100%;
+  padding: calc(24px * var(--spacing-scale, 1)) calc(22px * var(--spacing-scale, 1));
+  border: var(--border-width, 1px) solid $border-light;
+  border-radius: var(--radius-component, 14px);
+  background: $bg-card;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  text-align: center;
+  gap: calc(10px * var(--spacing-scale, 1));
+
+  h3 {
+    margin: 0;
+    color: $text-primary;
+    font-size: calc(var(--font-size-base, 14px) * 15 / 14);
+    font-weight: 600;
+  }
+
+  p {
+    margin: 0 0 calc(4px * var(--spacing-scale, 1));
+    color: $text-muted;
+    font-size: calc(var(--font-size-base, 14px) * 12 / 14);
+    line-height: var(--line-height, 1.55);
+  }
+}
+
+.workflow-canvas-empty-icon {
+  width: 48px;
+  height: 48px;
+  border-radius: 12px;
+  background: rgba(var(--accent-primary-rgb), 0.1);
+  color: var(--accent-primary);
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  margin-bottom: 2px;
 }
 
 // The content surface paints the desktop panel; the mobile drawer owns its overlay.
@@ -4818,8 +5431,8 @@ html:is(.theme-card-bg, .theme-has-custom-background) .workflow-view {
 
 .workflow-runs-panel {
   position: relative;
-  width: 280px;
-  flex: 0 0 280px;
+  width: 312px;
+  flex: 0 0 312px;
   min-height: 0;
   border-inline-start: var(--border-width, 1px) solid $border-color;
   background: var(--workflow-run-panel-bg, $bg-card);
@@ -5331,7 +5944,35 @@ html:is(.theme-card-bg, .theme-has-custom-background) .workflow-view {
   }
 }
 
+@media (max-width: 1120px) {
+  .header-action-label,
+  .header-unsaved-badge span:last-child {
+    display: none;
+  }
+
+  .header-workspace-button {
+    max-width: 148px;
+  }
+}
+
 @media (max-width: $breakpoint-mobile) {
+  .header-workspace-label,
+  .header-actions-divider {
+    display: none;
+  }
+
+  .header-workspace-button {
+    padding: 0 6px;
+  }
+
+  .workflow-canvas-toolbar {
+    bottom: 10px;
+  }
+
+  .workflow-canvas-tool-btn span {
+    display: none;
+  }
+
   .workflow-main {
     margin: 0;
     border: none;

@@ -7,6 +7,7 @@ import { fetchSessions, searchSessions, type SessionSearchResult, type SessionSu
 import { personRequest } from '@/api/person'
 import { useChatStore } from '@/stores/hermes/chat'
 import { useSessionSearch } from '@/composables/useSessionSearch'
+import { useTheme } from '@/composables/useTheme'
 import { historySessionSource, sessionAgentFields } from '@/utils/hermes/session-agent'
 import { getSourceLabel } from '@/shared/session-display'
 
@@ -18,6 +19,7 @@ const personScope = computed(() => route.name === 'hermes.person')
 const historyScope = computed(() => route.name === 'hermes.history' || route.name === 'hermes.historySession')
 const chatStore = useChatStore()
 const { sessionSearchOpen } = useSessionSearch()
+const { toggleBrightness } = useTheme()
 
 const query = ref('')
 const loading = ref(false)
@@ -37,7 +39,96 @@ type SearchItem = SessionSearchResult | (SessionSummary & {
   rank: number
 })
 
+type CommandAction = {
+  id: string
+  label: string
+  keywords: string
+  shortcut?: string
+  run: () => void | Promise<void>
+}
+
 const hasQuery = computed(() => query.value.trim().length > 0)
+
+const allActions = computed<CommandAction[]>(() => {
+  const list: CommandAction[] = [
+    {
+      id: 'new-chat',
+      label: t('chat.newChat'),
+      keywords: 'new chat 新建 会话 对话',
+      shortcut: '⌘N',
+      run: async () => {
+        chatStore.newChat()
+        if (router.currentRoute.value.name !== 'hermes.chat') {
+          await router.push({ name: 'hermes.chat' })
+        }
+      },
+    },
+    {
+      id: 'toggle-theme',
+      label: t('chat.commandToggleTheme'),
+      keywords: 'theme dark light 主题 深色 浅色',
+      run: async () => {
+        await toggleBrightness()
+      },
+    },
+    {
+      id: 'go-history',
+      label: t('chat.commandGoHistory'),
+      keywords: 'history 历史 记录',
+      run: () => { void router.push({ name: 'hermes.history' }) },
+    },
+    {
+      id: 'go-models',
+      label: t('chat.commandGoModels'),
+      keywords: 'models model provider 模型 设置',
+      run: () => { void router.push({ name: 'hermes.models' }) },
+    },
+    {
+      id: 'go-agents',
+      label: t('chat.commandGoAgents'),
+      keywords: 'agent agents 代理',
+      run: () => { void router.push({ name: 'hermes.agentManager' }) },
+    },
+    {
+      id: 'go-workflow',
+      label: t('chat.commandGoWorkflow'),
+      keywords: 'workflow flow 工作流',
+      run: () => { void router.push({ name: 'hermes.workflow' }) },
+    },
+    {
+      id: 'go-usage',
+      label: t('chat.commandGoUsage'),
+      keywords: 'usage token cost 用量 统计',
+      run: () => { void router.push({ name: 'hermes.usage' }) },
+    },
+    {
+      id: 'go-settings',
+      label: t('chat.commandGoSettings'),
+      keywords: 'settings preferences 设置',
+      shortcut: '⌘,',
+      run: () => { void router.push({ name: 'hermes.settings' }) },
+    },
+  ]
+  return list.filter((action) => {
+    if (action.id === 'go-history') return router.hasRoute('hermes.history')
+    if (action.id === 'go-models') return router.hasRoute('hermes.models')
+    if (action.id === 'go-agents') return router.hasRoute('hermes.agentManager')
+    if (action.id === 'go-workflow') return router.hasRoute('hermes.workflow')
+    if (action.id === 'go-usage') return router.hasRoute('hermes.usage')
+    if (action.id === 'go-settings') return router.hasRoute('hermes.settings')
+    return true
+  })
+})
+
+const filteredActions = computed<CommandAction[]>(() => {
+  const q = query.value.trim().toLowerCase()
+  if (!q) return allActions.value.slice(0, 4)
+  return allActions.value.filter(
+    (action) =>
+      action.label.toLowerCase().includes(q) ||
+      action.keywords.toLowerCase().includes(q),
+  )
+})
 
 const items = computed<SearchItem[]>(() => {
   if (hasQuery.value) return searchResults.value
@@ -48,6 +139,17 @@ const items = computed<SearchItem[]>(() => {
     rank: 0,
   }))
 })
+
+const totalSelectableCount = computed(() => filteredActions.value.length + items.value.length)
+
+async function runAction(action: CommandAction) {
+  sessionSearchOpen.value = false
+  try {
+    await action.run()
+  } catch (err) {
+    message.error(err instanceof Error ? err.message : t('chat.searchFailed'))
+  }
+}
 
 function formatSource(item: SearchItem): string {
   const source = historySessionSource(item)
@@ -173,10 +275,10 @@ function closeModal() {
 }
 
 function moveSelection(delta: number) {
-  const list = items.value
-  if (list.length === 0) return
+  const total = totalSelectableCount.value
+  if (total === 0) return
   const next = activeIndex.value + delta
-  activeIndex.value = (next + list.length) % list.length
+  activeIndex.value = (next + total) % total
 }
 
 async function handleKeydown(e: KeyboardEvent) {
@@ -193,7 +295,13 @@ async function handleKeydown(e: KeyboardEvent) {
   }
   if (e.key === 'Enter') {
     e.preventDefault()
-    const item = items.value[activeIndex.value]
+    const actionCount = filteredActions.value.length
+    if (activeIndex.value < actionCount) {
+      const action = filteredActions.value[activeIndex.value]
+      if (action) await runAction(action)
+      return
+    }
+    const item = items.value[activeIndex.value - actionCount]
     if (item) {
       await openItem(item)
     }
@@ -239,8 +347,8 @@ watch(query, (value) => {
 
 watch(historyScope, closeModal)
 
-watch(items, () => {
-  if (activeIndex.value >= items.value.length) {
+watch(totalSelectableCount, (total) => {
+  if (activeIndex.value >= total) {
     activeIndex.value = 0
   }
 })
@@ -275,42 +383,62 @@ onUnmounted(() => {
 
       <NInput
         ref="inputRef"
-      v-model:value="query"
-      :placeholder="t('chat.searchPlaceholder')"
-      clearable
-      size="large"
-    />
+        v-model:value="query"
+        :placeholder="t('chat.commandTrigger')"
+        clearable
+        size="large"
+      />
 
       <div class="search-body">
         <NSpin :show="loading">
-          <div v-if="items.length === 0" class="search-empty">
+          <div v-if="filteredActions.length === 0 && items.length === 0" class="search-empty">
             {{ hasQuery ? t('chat.searchNoResults') : t('chat.searchEmpty') }}
           </div>
           <div v-else class="result-list">
-            <button
-              v-for="(item, idx) in items"
-              :key="item.id"
-              class="result-item"
-              :class="{ active: idx === activeIndex }"
-              @click="openItem(item)"
-              @mouseenter="activeIndex = idx"
-            >
-              <div class="result-main">
-                <div class="result-title-row">
-                  <span class="result-title" dir="auto">{{ getItemTitle(item) }}</span>
-                  <span class="result-source">{{ formatSource(item) }}</span>
+            <template v-if="filteredActions.length > 0">
+              <div class="command-section-label">{{ t('chat.commandActions') }}</div>
+              <button
+                v-for="(action, idx) in filteredActions"
+                :key="action.id"
+                type="button"
+                class="command-action-item"
+                :class="{ active: idx === activeIndex }"
+                @click="runAction(action)"
+                @mouseenter="activeIndex = idx"
+              >
+                <span class="command-action-label">{{ action.label }}</span>
+                <kbd v-if="action.shortcut" class="command-action-kbd">{{ action.shortcut }}</kbd>
+              </button>
+            </template>
+
+            <template v-if="items.length > 0">
+              <div class="command-section-label">{{ t('chat.commandSessions') }}</div>
+              <button
+                v-for="(item, idx) in items"
+                :key="item.id"
+                type="button"
+                class="result-item"
+                :class="{ active: filteredActions.length + idx === activeIndex }"
+                @click="openItem(item)"
+                @mouseenter="activeIndex = filteredActions.length + idx"
+              >
+                <div class="result-main">
+                  <div class="result-title-row">
+                    <span class="result-title" dir="auto">{{ getItemTitle(item) }}</span>
+                    <span class="result-source">{{ formatSource(item) }}</span>
+                  </div>
+                  <div class="result-snippet" dir="auto">
+                    {{ hasQuery ? item.snippet || t('chat.searchNoSnippet') : item.preview || t('chat.searchRecent') }}
+                  </div>
                 </div>
-                <div class="result-snippet" dir="auto">
-                  {{ hasQuery ? item.snippet || t('chat.searchNoSnippet') : item.preview || t('chat.searchRecent') }}
+                <div class="result-meta">
+                  <span class="result-time">{{ formatTime(item.last_active || item.started_at) }}</span>
+                  <span v-if="hasQuery && item.matched_message_id != null" class="result-match">
+                    #{{ item.matched_message_id }}
+                  </span>
                 </div>
-              </div>
-              <div class="result-meta">
-                <span class="result-time">{{ formatTime(item.last_active || item.started_at) }}</span>
-                <span v-if="hasQuery && item.matched_message_id != null" class="result-match">
-                  #{{ item.matched_message_id }}
-                </span>
-              </div>
-            </button>
+              </button>
+            </template>
           </div>
         </NSpin>
       </div>
@@ -371,10 +499,55 @@ onUnmounted(() => {
 .result-list {
   display: flex;
   flex-direction: column;
-  gap: calc(8px * var(--spacing-scale, 1));
+  gap: calc(6px * var(--spacing-scale, 1));
   max-height: min(60vh, 540px);
   overflow-y: auto;
   padding-inline-end: calc(2px * var(--spacing-scale, 1));
+}
+
+.command-section-label {
+  padding: calc(4px * var(--spacing-scale, 1)) calc(4px * var(--spacing-scale, 1)) calc(2px * var(--spacing-scale, 1));
+  font-size: calc(var(--font-size-base, 14px) * 11 / 14);
+  font-weight: 600;
+  letter-spacing: 0.04em;
+  color: $text-muted;
+}
+
+.command-action-item {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: calc(12px * var(--spacing-scale, 1));
+  padding: calc(9px * var(--spacing-scale, 1)) calc(12px * var(--spacing-scale, 1));
+  border: var(--border-width, 1px) solid transparent;
+  border-radius: $radius-sm;
+  background: transparent;
+  color: $text-primary;
+  font: inherit;
+  font-size: calc(var(--font-size-base, 14px) * 13 / 14);
+  text-align: start;
+  cursor: pointer;
+  transition: border-color $transition-fast, background-color $transition-fast;
+
+  &:hover,
+  &.active {
+    border-color: rgba(var(--accent-primary-rgb), 0.25);
+    background: rgba(var(--accent-primary-rgb), 0.08);
+  }
+}
+
+.command-action-label {
+  font-weight: 500;
+}
+
+.command-action-kbd {
+  font-family: var(--font-code, $font-code);
+  font-size: calc(var(--font-size-base, 14px) * 11 / 14);
+  padding: 1px 6px;
+  border-radius: 5px;
+  border: var(--border-width, 1px) solid $border-color;
+  color: $text-muted;
 }
 
 .result-item {

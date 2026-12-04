@@ -1,6 +1,6 @@
 import { socketEndpoint } from '@/utils/deployment-url'
 import { io, type Socket } from 'socket.io-client'
-import { getApiKey, getBaseUrlValue, getActiveProfileName } from '../client'
+import { getActiveProfileName, getBaseUrlValue, socketAuth } from '../client'
 import type { RunEvent, StartRunRequest } from './chat'
 
 export interface GlobalAgentSocketOpenRequest {
@@ -56,10 +56,7 @@ export function connectGlobalAgent(profile?: string | null): Socket {
   socketProfile = nextProfile
   socket = io(socketEndpoint(getBaseUrlValue(), '/global-agent').url, {
     path: socketEndpoint(getBaseUrlValue(), '/global-agent').path,
-    auth: {
-      token: getApiKey(),
-      profile: nextProfile,
-    },
+    auth: socketAuth(() => ({ profile: nextProfile })),
     transports: ['websocket', 'polling'],
     reconnection: true,
     reconnectionAttempts: Infinity,

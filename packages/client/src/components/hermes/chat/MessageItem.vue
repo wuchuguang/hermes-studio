@@ -32,6 +32,7 @@ import { useVoiceSettings } from "@/composables/useVoiceSettings";
 import { speedToEdgeRate, hzToEdgePitch } from "@/utils/ttsHelpers";
 import { formatChatTimestamp } from "@/utils/chat-timestamp";
 import { openSubagentStream, subagentIdFromToolCall } from "@/utils/hermes/subagent-stream";
+import { parsePiCallbackMessage } from "@/utils/chat-experience";
 import type { WorkspaceRunChangeSummary } from "@/api/studio/sessions";
 import { isServerTtsProvider } from "@/api/studio/tts";
 import type { ProfileAvatar as ProfileAvatarData } from "@/api/hermes/profiles";
@@ -152,6 +153,21 @@ const displayText = computed(() => {
 const parsedMessageReference = computed(() =>
   props.message.role === 'user' ? parseMessageReference(displayText.value) : null,
 )
+const piCallbackInfo = computed(() =>
+  props.message.role === 'user' ? parsePiCallbackMessage(displayText.value) : null,
+)
+const piCallbackLabel = computed(() => {
+  const info = piCallbackInfo.value
+  if (!info) return ''
+  if (info.outcome === 'timed_out') return t('subagent.piCallbackTimedOut', { id: info.taskId })
+  if (info.outcome === 'failed') return t('subagent.piCallbackFailed', { id: info.taskId })
+  if (info.outcome === 'interrupted') return t('subagent.piCallbackInterrupted', { id: info.taskId })
+  return t('subagent.piCallbackCompleted', { id: info.taskId })
+})
+function handleOpenPiCallbackLogs() {
+  if (!piCallbackInfo.value || !chatStore.activeSessionId) return
+  openSubagentStream(chatStore.activeSessionId, piCallbackInfo.value.subagentId)
+}
 const referencedContentMarkdown = computed(() =>
   parsedMessageReference.value
     ? formatReferencedContentForDisplay(parsedMessageReference.value.content)
@@ -1200,6 +1216,23 @@ onBeforeUnmount(() => {
         </div>
       </Transition>
     </template>
+    <div
+      v-else-if="piCallbackInfo"
+      class="pi-callback-chip"
+      :class="`outcome-${piCallbackInfo.outcome}`"
+      data-theme-surface="card"
+      data-testid="pi-callback-chip"
+    >
+      <span class="pi-callback-dot" aria-hidden="true" />
+      <span class="pi-callback-label">{{ piCallbackLabel }}</span>
+      <button
+        type="button"
+        class="pi-callback-logs-btn"
+        @click="handleOpenPiCallbackLogs"
+      >
+        {{ t('subagent.viewLogs') }}
+      </button>
+    </div>
     <template v-else>
       <div class="msg-body">
         <div class="msg-content" :class="message.role">
@@ -2418,4 +2451,56 @@ onBeforeUnmount(() => {
     padding-inline-end: 8px !important;
   }
 }
+.pi-callback-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  margin: 4px auto;
+  padding: 5px 12px;
+  border: var(--border-width, 1px) solid $border-light;
+  border-radius: 999px;
+  background: $bg-card;
+  color: $text-secondary;
+  font-size: calc(var(--font-size-base, 14px) * 12 / 14);
+}
+
+.pi-callback-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  flex-shrink: 0;
+  background: var(--success);
+}
+
+.pi-callback-chip.outcome-timed_out .pi-callback-dot {
+  background: var(--warning);
+}
+
+.pi-callback-chip.outcome-failed .pi-callback-dot {
+  background: var(--error);
+}
+
+.pi-callback-chip.outcome-interrupted .pi-callback-dot {
+  background: $text-secondary;
+}
+
+.pi-callback-label {
+  color: $text-primary;
+  font-weight: 500;
+}
+
+.pi-callback-logs-btn {
+  padding: 1px 8px;
+  border: var(--border-width, 1px) solid $border-light;
+  border-radius: 999px;
+  background: transparent;
+  color: var(--accent-primary);
+  font-size: calc(var(--font-size-base, 14px) * 11.5 / 14);
+  cursor: pointer;
+
+  &:hover {
+    border-color: var(--accent-primary);
+  }
+}
+
 </style>

@@ -77,7 +77,7 @@ export async function saveEnvValueForProfile(profile: string, key: string, value
 }
 export const saveEnvValue = (key: string, value: string) => saveEnvValueForProfile(getActiveProfileName(), key, value)
 
-const displayKeys = ['copilotEnabled', 'modelAliases', 'customModels', 'modelVisibility', 'providerLabels', 'providerPreferredModels'] as const
+const displayKeys = ['copilotEnabled', 'modelAliases', 'customModels', 'modelVisibility', 'disabledProviders', 'providerLabels', 'providerPreferredModels'] as const
 
 const sharedDisplayKeys = ['providerLabels', 'providerPreferredModels'] as const
 function accountPreferenceMap(value: Record<string, any> | undefined, imports: Record<string, Record<string, string>>): Record<string, any> {

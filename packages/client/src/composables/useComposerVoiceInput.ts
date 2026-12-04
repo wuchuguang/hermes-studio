@@ -170,17 +170,25 @@ export function useComposerVoiceInput(options: {
     localStreamError.value = null
     const { captureId } = await dialogue.beginCapture()
     try {
-      if (isDesktopShell()) {
-        const settings = await fetchSttSettings()
-        if (dialogue.activeCaptureId.value !== captureId) return
-        const provider = settings.activeProvider
-        if (
-          !provider || provider === 'browser'
-          || (provider !== 'local' && !settings.providers.find(row => row.provider === provider)?.secrets.apiKey)
-        ) {
-          throw new Error(t('chat.voiceInput.backendSttRequired'))
+      const settings = await fetchSttSettings().catch(() => null)
+      if (dialogue.activeCaptureId.value !== captureId) return
+      if (settings) {
+        if (isDesktopShell()) {
+          const provider = settings.activeProvider
+          if (
+            !provider || provider === 'browser'
+            || (provider !== 'local' && !settings.providers.find(row => row.provider === provider)?.secrets.apiKey)
+          ) {
+            throw new Error(t('chat.voiceInput.backendSttRequired'))
+          }
         }
-        sttSettings.applyServerSttSettings(settings, true)
+        if (settings.activeProvider && settings.activeProvider !== 'browser') {
+          sttSettings.applyServerSttSettings(settings, true)
+        } else if (isDesktopShell()) {
+          sttSettings.applyServerSttSettings(settings, true)
+        }
+      } else if (isDesktopShell()) {
+        throw new Error(t('chat.voiceInput.backendSttRequired'))
       }
       const useBrowserProvider = sttSettings.provider.value === 'browser'
       const useLocalProvider = sttSettings.provider.value === 'local'

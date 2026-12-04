@@ -24,6 +24,22 @@ import {
 } from '../public/users'
 import { getUserTheme, removeAllUserThemeAssets, toUserThemePayload } from '../services/theme/user-theme'
 import { getUserJwtExpiresSeconds, issueAppJwt, issueUserJwt } from '../public/auth'
+import { logger } from '../public/logging'
+import { isLocalConsoleRequest } from '../services/auth/request-origin'
+import {
+  beginRemoteLogin,
+  decideLoginChallenge,
+  kickOtherRememberedSessions,
+  kickRememberedSession,
+  listRememberedSessions,
+  listVisibleChallenges,
+  pollRemoteLogin,
+  rememberLogin,
+  refreshRememberedLogin,
+  replaceRememberedLogin,
+  revokeRememberedSessions,
+  type RememberedLogin,
+} from '../services/auth/web-login'
 import { consumeAppAuthorizationCode, upsertAppConnection, type AppConnectionType } from '../services/app-relay/app-connections'
 import { listProfileNamesFromDisk } from '../public/profile-config'
 import { startOutboundRelayClient, stopOutboundRelayClient } from '../public/global-agent'
@@ -64,6 +80,7 @@ export async function currentUser(ctx: Context) {
       updated_at: user.updated_at,
       last_login_at: user.last_login_at,
       avatar: user.avatar || '',
+      sessionId: ctx.state.webSessionId || null,
       requiresCredentialChange: process.env.HERMES_DESKTOP === 'true'
         ? false
         : user.username === DEFAULT_USERNAME && verifyPassword(DEFAULT_PASSWORD, user.password_hash),
@@ -215,10 +232,20 @@ function accessibleProfileNames(user: UserRecord): string[] {
   return listUserProfiles(user.id).map(profile => profile.profile_name)
 }
 
+function rememberedLoginBody(user: UserRecord, login: RememberedLogin) {
+  return {
+    token: login.accessToken,
+    refreshToken: login.refreshToken,
+    userId: user.id,
+    sessionId: login.sessionId,
+    profiles: accessibleProfileNames(user),
+    theme: toUserThemePayload(getUserTheme(user.id)),
+  }
+}
+
 /**
  * POST /api/auth/login
- * Authenticate with username/password (public).
- * Returns a user-scoped JWT on success.
+ * 本机控制台直接记住登录。公网入口只核验密码，等这台 Mac 确认后再记住。
  */
 export async function login(ctx: Context) {
   const { username, password } = ctx.request.body as { username?: string; password?: string }
@@ -228,14 +255,160 @@ export async function login(ctx: Context) {
     return
   }
 
-  const result = await passwordLogin(ctx, username, password)
-  if (!result.ok) return
-  ctx.body = {
-    token: result.token,
-    userId: result.user.id,
-    profiles: accessibleProfileNames(result.user),
-    theme: toUserThemePayload(getUserTheme(result.user.id)),
+  const authentication = await authenticatePasswordUser(ctx, username, password)
+  if (!authentication.ok) return
+  const { user, ip } = authentication
+
+  if (!isLocalConsoleRequest(ctx)) {
+    const pending = beginRemoteLogin(user, ctx)
+    if (pending === 'limit') {
+      ctx.status = 429
+      ctx.body = { error: 'Too many login confirmations are waiting', code: 'login_confirmation_limit' }
+      return
+    }
+    if (!pending) {
+      ctx.status = 500
+      ctx.body = { error: 'Failed to start login confirmation' }
+      return
+    }
+    recordPasswordSuccess(ip)
+    ctx.status = 202
+    ctx.body = {
+      pending: true,
+      challengeId: pending.challengeId,
+      pollToken: pending.pollToken,
+      expiresAt: pending.expiresAt,
+    }
+    return
   }
+
+  const issued = await rememberLogin(user, ctx)
+  if (!issued) {
+    ctx.status = 500
+    ctx.body = { error: 'Failed to remember login session' }
+    return
+  }
+  recordPasswordSuccess(ip)
+  ctx.body = rememberedLoginBody(user, issued)
+}
+
+export async function pollLoginChallenge(ctx: Context) {
+  const body = ctx.request.body as { pollToken?: string } | undefined
+  const challengeId = String(ctx.params.id || '').trim()
+  const pollToken = String(body?.pollToken || '').trim()
+  if (!challengeId || !pollToken) {
+    ctx.status = 400
+    ctx.body = { error: 'Challenge and poll token are required' }
+    return
+  }
+  const result = await pollRemoteLogin(challengeId, pollToken)
+  if (result.status !== 'approved') {
+    ctx.body = { status: result.status }
+    return
+  }
+  ctx.body = { status: 'approved', ...rememberedLoginBody(result.user, result.login) }
+}
+
+export async function refreshLogin(ctx: Context) {
+  const refreshToken = String((ctx.request.body as { refreshToken?: string } | undefined)?.refreshToken || '').trim()
+  if (!refreshToken) {
+    ctx.status = 400
+    ctx.body = { error: 'Refresh token is required' }
+    return
+  }
+  const result = await refreshRememberedLogin(refreshToken)
+  if (!result) {
+    ctx.status = 401
+    ctx.body = { error: 'Unauthorized' }
+    return
+  }
+  ctx.body = rememberedLoginBody(result.user, result.login)
+}
+
+function requireLocalConsole(ctx: Context): boolean {
+  if (isLocalConsoleRequest(ctx)) return true
+  ctx.status = 403
+  ctx.body = { error: 'Login confirmation is only available on this Mac' }
+  return false
+}
+
+export async function listLoginChallenges(ctx: Context) {
+  if (!requireLocalConsole(ctx)) return
+  const userId = ctx.state.user?.id
+  if (!userId) {
+    ctx.status = 401
+    ctx.body = { error: 'Unauthorized' }
+    return
+  }
+  ctx.body = { challenges: listVisibleChallenges(userId) }
+}
+
+async function decideChallenge(ctx: Context, decision: 'approved' | 'denied') {
+  if (!requireLocalConsole(ctx)) return
+  const user = ctx.state.user?.id ? findUserById(ctx.state.user.id) : null
+  if (!user) {
+    ctx.status = 401
+    ctx.body = { error: 'Unauthorized' }
+    return
+  }
+  const challenge = decideLoginChallenge(user, String(ctx.params.id || '').trim(), decision)
+  if (!challenge) {
+    ctx.status = 404
+    ctx.body = { error: 'Login confirmation was not found or has expired' }
+    return
+  }
+  ctx.body = { status: decision }
+}
+
+export async function approveLoginChallenge(ctx: Context) {
+  await decideChallenge(ctx, 'approved')
+}
+
+export async function denyLoginChallenge(ctx: Context) {
+  await decideChallenge(ctx, 'denied')
+}
+
+export async function listWebSessions(ctx: Context) {
+  const userId = ctx.state.user?.id
+  if (!userId) {
+    ctx.status = 401
+    ctx.body = { error: 'Unauthorized' }
+    return
+  }
+  ctx.body = { sessions: listRememberedSessions(userId, ctx.state.webSessionId) }
+}
+
+export async function revokeWebSessionHandler(ctx: Context) {
+  const userId = ctx.state.user?.id
+  if (!userId) {
+    ctx.status = 401
+    ctx.body = { error: 'Unauthorized' }
+    return
+  }
+  const sessionId = String(ctx.params.id || '').trim()
+  if (!kickRememberedSession(userId, sessionId)) {
+    ctx.status = 404
+    ctx.body = { error: 'Login session was not found' }
+    return
+  }
+  ctx.body = { success: true, current: ctx.state.webSessionId === sessionId }
+}
+
+export async function revokeOtherWebSessionsHandler(ctx: Context) {
+  const user = ctx.state.user?.id ? findUserById(ctx.state.user.id) : null
+  if (!user) {
+    ctx.status = 401
+    ctx.body = { error: 'Unauthorized' }
+    return
+  }
+  const issued = await kickOtherRememberedSessions(user, ctx)
+  const fresh = findUserById(user.id)
+  if (!issued || !fresh) {
+    ctx.status = 500
+    ctx.body = { error: 'Failed to keep the current login' }
+    return
+  }
+  ctx.body = { success: true, ...rememberedLoginBody(fresh, issued) }
 }
 
 function normalizeAppLoginField(value: unknown, maxLength: number): string {
@@ -538,7 +711,13 @@ export async function changePassword(ctx: Context) {
   }
 
   updateUserPassword(user.id, newPassword)
-  ctx.body = { success: true }
+  const issued = await replaceRememberedLogin(user.id, ctx)
+  const fresh = findUserById(user.id)
+  logger.info({ userId: user.id, username: user.username, sessionId: issued?.sessionId || '' }, '用户已修改密码，旧登录已全部吊销')
+  ctx.body = {
+    success: true,
+    ...(issued && fresh ? rememberedLoginBody(fresh, issued) : {}),
+  }
 }
 
 /**
@@ -758,6 +937,15 @@ export async function updateManagedUser(ctx: Context) {
     profiles: nextRole === 'super_admin' ? [] : profiles,
     defaultProfile: body.defaultProfile,
   })
+  const passwordChanged = Boolean(password)
+  const disabled = nextStatus === 'disabled' && user.status !== 'disabled'
+  if (passwordChanged || disabled) {
+    const removed = revokeRememberedSessions(user.id)
+    logger.info(
+      { userId: user.id, username: user.username, removed, passwordChanged, disabled },
+      '账号口令或状态已调整，已吊销该用户的已记住登录',
+    )
+  }
   ctx.body = { user: findUserById(user.id), users: listUsers() }
 }
 
@@ -786,6 +974,7 @@ export async function deleteManagedUser(ctx: Context) {
   }
 
   await removeAllUserThemeAssets(user.id)
+  revokeRememberedSessions(user.id)
   deleteUser(user.id)
   ctx.body = { success: true, users: listUsers() }
 }

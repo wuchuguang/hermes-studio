@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { ref, computed } from 'vue'
-import { NButton, NModal, NInput, NSelect, useMessage, useDialog } from 'naive-ui'
+import { NButton, NModal, NInput, NSelect, NSwitch, useMessage, useDialog } from 'naive-ui'
 import type { AvailableModelGroup } from '@/api/hermes/system'
 import { useModelsStore } from '@/stores/hermes/models'
 import { useAppStore } from '@/stores/hermes/app'
@@ -68,7 +68,9 @@ const aliasInput = ref('')
 const showVisibilityModal = ref(false)
 const defaultingProvider = ref(false)
 const defaultingModel = ref<string | null>(null)
-const catalogChanged = useModelCatalogNotice(() => showEditorModal.value || showAliasListModal.value || showAliasModal.value || showVisibilityModal.value || deleting.value || refreshingModels.value || restoringModels.value || defaultingProvider.value || defaultingModel.value !== null)
+const togglingEnabled = ref(false)
+const isProviderEnabled = computed(() => props.provider.enabled !== false)
+const catalogChanged = useModelCatalogNotice(() => showEditorModal.value || showAliasListModal.value || showAliasModal.value || showVisibilityModal.value || deleting.value || refreshingModels.value || restoringModels.value || defaultingProvider.value || defaultingModel.value !== null || togglingEnabled.value)
 
 const visibilityRule = computed(() => appStore.getProviderVisibility(props.provider.provider))
 const isFiltered = computed(() => visibilityRule.value.mode === 'include')
@@ -155,6 +157,20 @@ async function clearAlias() {
 
 function openVisibilityModal() {
   showVisibilityModal.value = true
+}
+
+async function handleToggleEnabled(enabled: boolean) {
+  if (togglingEnabled.value) return
+  togglingEnabled.value = true
+  try {
+    await modelsStore.setProviderEnabled(props.provider.provider, enabled)
+    catalogChanged()
+    message.success(t(enabled ? 'models.providerEnabledUpdated' : 'models.providerDisabledUpdated', { name: displayName.value }))
+  } catch (e: any) {
+    message.error(e?.message || t('models.providerToggleFailed'))
+  } finally {
+    togglingEnabled.value = false
+  }
 }
 
 async function handleDelete() {
@@ -265,14 +281,24 @@ async function handleRestoreModels() {
 </script>
 
 <template>
-  <div class="provider-card">
+  <div class="provider-card" :class="{ 'is-disabled': !isProviderEnabled }">
     <div class="card-header">
       <h3 class="provider-name">{{ displayName }}</h3>
       <div class="provider-badges">
-        <span v-if="isDefaultProvider" class="type-badge default">{{ t('models.currentDefault') }}</span>
+        <span v-if="!isProviderEnabled" class="type-badge disabled">{{ t('models.providerDisabledBadge') }}</span>
+        <span v-else-if="isDefaultProvider" class="type-badge default">{{ t('models.currentDefault') }}</span>
         <span class="type-badge" :class="isCustom ? 'custom' : 'builtin'">
           {{ isCustom ? t('models.customType') : t('models.builtIn') }}
         </span>
+        <NSwitch
+          class="provider-enable-switch"
+          size="small"
+          :value="isProviderEnabled"
+          :loading="togglingEnabled"
+          :aria-label="t('models.providerToggleLabel', { name: displayName })"
+          :title="isProviderEnabled ? t('models.providerEnabledBadge') : t('models.providerDisabledBadge')"
+          @update:value="handleToggleEnabled"
+        />
       </div>
     </div>
 
@@ -300,7 +326,7 @@ async function handleRestoreModels() {
           :value="defaultModelSelectValue"
           :options="defaultModelOptions"
           :placeholder="t('models.selectModel')"
-          :disabled="provider.models.length === 0"
+          :disabled="!isProviderEnabled || provider.models.length === 0"
           :loading="defaultingModel !== null"
           @update:value="handleSetDefaultModel"
         />
@@ -329,7 +355,7 @@ async function handleRestoreModels() {
       <NButton
         size="tiny"
         quaternary
-        :disabled="isDefaultProvider || provider.models.length === 0"
+        :disabled="!isProviderEnabled || isDefaultProvider || provider.models.length === 0"
         :loading="defaultingProvider"
         @click="handleSetDefaultProvider"
       >
@@ -486,6 +512,19 @@ async function handleRestoreModels() {
     background: rgba(var(--warning-rgb), 0.14);
     color: $warning;
   }
+
+  &.disabled {
+    border: var(--border-width, 1px) solid $border-light;
+    color: $text-muted;
+  }
+}
+
+.provider-card.is-disabled {
+  opacity: 0.72;
+}
+
+.provider-enable-switch {
+  flex-shrink: 0;
 }
 
 .card-body {

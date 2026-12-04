@@ -15,6 +15,8 @@ export interface JevSettings {
   groupMessageRoutingEnabled: boolean
   groupHandoffReviewEnabled: boolean
   groupLoopDetectionEnabled: boolean
+  groupMessageRoutingIncludeSummary: boolean
+  groupMessageRoutingContextMessages: number
   groupMessageRoutingMinConfidence: number
   groupMessageRoutingMode: 'suggest' | 'auto'
   groupMessageRoutingTimeoutMs: number
@@ -81,6 +83,8 @@ const defaults: StoredSettings = {
   groupMessageRoutingEnabled: false,
   groupHandoffReviewEnabled: true,
   groupLoopDetectionEnabled: true,
+  groupMessageRoutingIncludeSummary: true,
+  groupMessageRoutingContextMessages: 6,
   groupMessageRoutingMinConfidence: 0.9,
   groupMessageRoutingMode: 'suggest',
   groupMessageRoutingTimeoutMs: 1500,
@@ -134,7 +138,7 @@ function settingsPath(): string {
 function normalize(input: unknown, current = defaults): StoredSettings {
   if (!input || typeof input !== 'object' || Array.isArray(input)) throw new JevError('Invalid JEV settings')
   const value = input as Record<string, unknown>
-  if (Object.keys(value).some(key => !['personMemoryEnabled', 'personMemoryKindRoutingEnabled', 'personMemoryRelevanceFilterEnabled', 'personMemoryRerankEnabled', 'personMemoryWriteReviewEnabled', 'personMemoryCandidateLimit', 'personMemoryRecallMinConfidence', 'personMemoryFilterMinConfidence', 'personMemoryMinConfidence', 'personMemoryTimeoutMs', 'ekkoComputerUseMatchEnabled', 'ekkoComputerUseMatchCandidateLimit', 'ekkoComputerUseMatchMinConfidence', 'ekkoComputerUseMatchTimeoutMs', 'ekkoComputerUseVerifyEnabled', 'ekkoComputerUseVerifyMinConfidence', 'ekkoComputerUseVerifyTimeoutMs', 'browserMatchEnabled', 'browserMatchCandidateLimit', 'browserMatchMinConfidence', 'browserMatchTimeoutMs', 'browserVerifyEnabled', 'browserVerifyMinConfidence', 'browserVerifyTimeoutMs', 'groupSummaryReviewEnabled', 'groupSummaryReviewMinConfidence', 'groupSummaryRevisionEnabled', 'groupSummaryReviewTimeoutMs', 'workflowQualityEnabled', 'workflowQualityMinConfidence', 'workflowQualityTimeoutMs', 'groupMessageRoutingEnabled', 'groupHandoffReviewEnabled', 'groupLoopDetectionEnabled', 'groupMessageRoutingMinConfidence', 'groupMessageRoutingMode', 'groupMessageRoutingTimeoutMs', 'baseUrl', 'model', 'timeoutMs', 'apiKey', 'ekkoSkillsEnabled', 'ekkoSkillsCandidateLimit', 'ekkoSkillsMinConfidence', 'ekkoSkillsTimeoutMs', 'ekkoMemoryEnabled', 'ekkoMemoryKindRoutingEnabled', 'ekkoMemoryRelevanceFilterEnabled', 'ekkoMemoryRerankEnabled', 'ekkoMemoryWriteReviewEnabled', 'ekkoMemoryCandidateLimit', 'ekkoMemoryRecallMinConfidence', 'ekkoMemoryFilterMinConfidence', 'ekkoMemoryMinConfidence', 'ekkoMemoryTimeoutMs'].includes(key))) {
+  if (Object.keys(value).some(key => !['personMemoryEnabled', 'personMemoryKindRoutingEnabled', 'personMemoryRelevanceFilterEnabled', 'personMemoryRerankEnabled', 'personMemoryWriteReviewEnabled', 'personMemoryCandidateLimit', 'personMemoryRecallMinConfidence', 'personMemoryFilterMinConfidence', 'personMemoryMinConfidence', 'personMemoryTimeoutMs', 'ekkoComputerUseMatchEnabled', 'ekkoComputerUseMatchCandidateLimit', 'ekkoComputerUseMatchMinConfidence', 'ekkoComputerUseMatchTimeoutMs', 'ekkoComputerUseVerifyEnabled', 'ekkoComputerUseVerifyMinConfidence', 'ekkoComputerUseVerifyTimeoutMs', 'browserMatchEnabled', 'browserMatchCandidateLimit', 'browserMatchMinConfidence', 'browserMatchTimeoutMs', 'browserVerifyEnabled', 'browserVerifyMinConfidence', 'browserVerifyTimeoutMs', 'groupSummaryReviewEnabled', 'groupSummaryReviewMinConfidence', 'groupSummaryRevisionEnabled', 'groupSummaryReviewTimeoutMs', 'workflowQualityEnabled', 'workflowQualityMinConfidence', 'workflowQualityTimeoutMs', 'groupMessageRoutingEnabled', 'groupHandoffReviewEnabled', 'groupLoopDetectionEnabled', 'groupMessageRoutingIncludeSummary', 'groupMessageRoutingContextMessages', 'groupMessageRoutingMinConfidence', 'groupMessageRoutingMode', 'groupMessageRoutingTimeoutMs', 'baseUrl', 'model', 'timeoutMs', 'apiKey', 'ekkoSkillsEnabled', 'ekkoSkillsCandidateLimit', 'ekkoSkillsMinConfidence', 'ekkoSkillsTimeoutMs', 'ekkoMemoryEnabled', 'ekkoMemoryKindRoutingEnabled', 'ekkoMemoryRelevanceFilterEnabled', 'ekkoMemoryRerankEnabled', 'ekkoMemoryWriteReviewEnabled', 'ekkoMemoryCandidateLimit', 'ekkoMemoryRecallMinConfidence', 'ekkoMemoryFilterMinConfidence', 'ekkoMemoryMinConfidence', 'ekkoMemoryTimeoutMs'].includes(key))) {
     throw new JevError('Unknown JEV setting')
   }
   const next = { ...current }
@@ -142,7 +146,7 @@ function normalize(input: unknown, current = defaults): StoredSettings {
     if (typeof value.ekkoMemoryEnabled !== 'boolean') throw new JevError('JEV ekkoMemoryEnabled must be a boolean')
     next.ekkoMemoryEnabled = value.ekkoMemoryEnabled
   }
-  for (const key of ['personMemoryEnabled', 'personMemoryKindRoutingEnabled', 'personMemoryRelevanceFilterEnabled', 'personMemoryRerankEnabled', 'personMemoryWriteReviewEnabled', 'browserMatchEnabled', 'browserVerifyEnabled', 'groupSummaryReviewEnabled', 'groupSummaryRevisionEnabled', 'workflowQualityEnabled', 'groupMessageRoutingEnabled', 'groupHandoffReviewEnabled', 'groupLoopDetectionEnabled', 'ekkoSkillsEnabled', 'ekkoMemoryKindRoutingEnabled', 'ekkoMemoryRelevanceFilterEnabled', 'ekkoMemoryRerankEnabled', 'ekkoMemoryWriteReviewEnabled'] as const) {
+  for (const key of ['personMemoryEnabled', 'personMemoryKindRoutingEnabled', 'personMemoryRelevanceFilterEnabled', 'personMemoryRerankEnabled', 'personMemoryWriteReviewEnabled', 'browserMatchEnabled', 'browserVerifyEnabled', 'groupSummaryReviewEnabled', 'groupSummaryRevisionEnabled', 'workflowQualityEnabled', 'groupMessageRoutingEnabled', 'groupHandoffReviewEnabled', 'groupLoopDetectionEnabled', 'groupMessageRoutingIncludeSummary', 'ekkoSkillsEnabled', 'ekkoMemoryKindRoutingEnabled', 'ekkoMemoryRelevanceFilterEnabled', 'ekkoMemoryRerankEnabled', 'ekkoMemoryWriteReviewEnabled'] as const) {
     if (value[key] === undefined) continue
     if (typeof value[key] !== 'boolean') throw new JevError(`Invalid JEV ${key}`)
     next[key] = value[key]
@@ -175,6 +179,8 @@ function normalize(input: unknown, current = defaults): StoredSettings {
     if (value.groupMessageRoutingMode !== 'suggest' && value.groupMessageRoutingMode !== 'auto') throw new JevError('Invalid JEV group message routing mode')
     next.groupMessageRoutingMode = value.groupMessageRoutingMode
   }
+  if (value.groupMessageRoutingContextMessages !== undefined) next.groupMessageRoutingContextMessages = value.groupMessageRoutingContextMessages as number
+  if (!Number.isInteger(next.groupMessageRoutingContextMessages) || next.groupMessageRoutingContextMessages < 0 || next.groupMessageRoutingContextMessages > 30) throw new JevError('Invalid JEV group message routing context messages')
   if (value.groupMessageRoutingMinConfidence !== undefined) next.groupMessageRoutingMinConfidence = value.groupMessageRoutingMinConfidence as number
   if (value.groupMessageRoutingTimeoutMs !== undefined) next.groupMessageRoutingTimeoutMs = value.groupMessageRoutingTimeoutMs as number
   if (!Number.isFinite(next.groupMessageRoutingMinConfidence) || next.groupMessageRoutingMinConfidence < 0.5 || next.groupMessageRoutingMinConfidence > 1) throw new JevError('Invalid JEV group message routing confidence')
@@ -248,7 +254,7 @@ function publicSettings(value: StoredSettings): JevSettings {
     personMemoryFilterMinConfidence: value.personMemoryFilterMinConfidence,
     personMemoryMinConfidence: value.personMemoryMinConfidence,
     personMemoryTimeoutMs: value.personMemoryTimeoutMs,
-    groupMessageRoutingEnabled: value.groupMessageRoutingEnabled, groupHandoffReviewEnabled: value.groupHandoffReviewEnabled, groupLoopDetectionEnabled: value.groupLoopDetectionEnabled, groupMessageRoutingMinConfidence: value.groupMessageRoutingMinConfidence, groupMessageRoutingMode: value.groupMessageRoutingMode, groupMessageRoutingTimeoutMs: value.groupMessageRoutingTimeoutMs,
+    groupMessageRoutingEnabled: value.groupMessageRoutingEnabled, groupHandoffReviewEnabled: value.groupHandoffReviewEnabled, groupLoopDetectionEnabled: value.groupLoopDetectionEnabled, groupMessageRoutingIncludeSummary: value.groupMessageRoutingIncludeSummary, groupMessageRoutingContextMessages: value.groupMessageRoutingContextMessages, groupMessageRoutingMinConfidence: value.groupMessageRoutingMinConfidence, groupMessageRoutingMode: value.groupMessageRoutingMode, groupMessageRoutingTimeoutMs: value.groupMessageRoutingTimeoutMs,
     workflowQualityEnabled: value.workflowQualityEnabled, workflowQualityMinConfidence: value.workflowQualityMinConfidence, workflowQualityTimeoutMs: value.workflowQualityTimeoutMs,
     groupSummaryReviewEnabled: value.groupSummaryReviewEnabled, groupSummaryReviewMinConfidence: value.groupSummaryReviewMinConfidence, groupSummaryRevisionEnabled: value.groupSummaryRevisionEnabled, groupSummaryReviewTimeoutMs: value.groupSummaryReviewTimeoutMs,
     ekkoComputerUseMatchEnabled: value.ekkoComputerUseMatchEnabled,

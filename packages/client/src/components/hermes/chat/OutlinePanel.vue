@@ -2,10 +2,11 @@
 import { computed } from 'vue'
 import { useI18n } from 'vue-i18n'
 import type { Message } from '@/stores/hermes/chat'
+import { parsePiCallbackMessage } from '@/utils/chat-experience'
 
 interface OutlineItem {
   id: string
-  type: 'user' | 'outline'
+  type: 'user' | 'outline' | 'plan' | 'pi'
   content: string
   messageId: string
   level: number
@@ -82,28 +83,55 @@ function extractUserQuestion(text: string): string {
 const outlineItems = computed<OutlineItem[]>(() => {
   const items: OutlineItem[] = []
   let i = 0
-  const filteredMessages = props.messages.filter(m => m.role === 'user' || m.role === 'assistant')
-  
+  const filteredMessages = props.messages.filter(m => m.role === 'user' || m.role === 'assistant' || Boolean(m.taskPlan))
+
   while (i < filteredMessages.length) {
     const msg = filteredMessages[i]
-    if (msg.role === 'user') {
+    if (msg.taskPlan) {
+      const completed = msg.taskPlan.plan.filter(step => step.status === 'completed').length
       items.push({
-        id: `user-${msg.id}`,
-        type: 'user',
-        content: extractUserQuestion(msg.content || ''),
+        id: `plan-${msg.id}`,
+        type: 'plan',
+        content: t('subagent.outlinePlan', { completed, total: msg.taskPlan.plan.length }),
         messageId: msg.id,
         level: 0,
-        anchorId: `message-${msg.id}`
+        anchorId: `message-${msg.id}`,
       })
       i++
-      while (i < filteredMessages.length && filteredMessages[i].role !== 'assistant') {
+      continue
+    }
+    if (msg.role === 'user') {
+      const piCallback = parsePiCallbackMessage(msg.content || '')
+      if (piCallback) {
+        items.push({
+          id: `pi-${msg.id}`,
+          type: 'pi',
+          content: t('subagent.outlinePi', { id: piCallback.taskId }),
+          messageId: msg.id,
+          level: 0,
+          anchorId: `message-${msg.id}`,
+        })
+      } else {
+        items.push({
+          id: `user-${msg.id}`,
+          type: 'user',
+          content: extractUserQuestion(msg.content || ''),
+          messageId: msg.id,
+          level: 0,
+          anchorId: `message-${msg.id}`,
+        })
+      }
+      i++
+      while (i < filteredMessages.length && filteredMessages[i].role !== 'assistant' && !filteredMessages[i].taskPlan) {
         i++
       }
-      if (i < filteredMessages.length) {
+      if (i < filteredMessages.length && filteredMessages[i].role === 'assistant') {
         const assistantMsg = filteredMessages[i]
         const headings = extractAllHeadings(assistantMsg.content || '', assistantMsg.id)
         items.push(...headings)
+        i++
       }
+      continue
     }
     i++
   }
@@ -135,6 +163,15 @@ function scrollToTarget(item: OutlineItem) {
               <span class="q-label">Q:</span>
               <span class="q-text" dir="auto">{{ item.content }}</span>
             </div>
+          </div>
+          <div
+            v-else-if="item.type === 'plan' || item.type === 'pi'"
+            class="outline-item milestone-item"
+            :class="`milestone-${item.type}`"
+            @click="scrollToTarget(item)"
+          >
+            <span class="milestone-dot" aria-hidden="true" />
+            <span class="milestone-text" dir="auto">{{ item.content }}</span>
           </div>
           <div
             v-else
@@ -308,4 +345,32 @@ function scrollToTarget(item: OutlineItem) {
   font-size: calc(var(--font-size-base, 14px) * 13 / 14);
   padding: calc(20px * var(--spacing-scale, 1)) 0;
 }
+.milestone-item {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  padding: 4px 8px;
+  font-size: calc(var(--font-size-base, 14px) * 12 / 14);
+  color: $text-secondary;
+}
+
+.milestone-dot {
+  width: 6px;
+  height: 6px;
+  border-radius: 50%;
+  flex-shrink: 0;
+  background: var(--accent-primary);
+}
+
+.milestone-plan .milestone-dot {
+  background: var(--success);
+}
+
+.milestone-text {
+  min-width: 0;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+}
+
 </style>

@@ -17,12 +17,14 @@ import { studioMcpUsageGuidelines } from '../../public/runs/prompt'
 import { leaseEkkoMcpServers } from './ekko-mcp-lease'
 import { studioMcpCapabilities } from '../../public/runs/mcp-capabilities'
 import { builtinAgentPermissionModes, resolveEffectiveAgentPermissionMode } from '../../contracts/agents/permission-mode'
-import { saveTaskPlan } from '../../repositories/task-plan-store'
+import { latestTaskPlan, saveTaskPlan } from '../../repositories/task-plan-store'
+import { formatOpenSessionTasksContext, formatUnfinishedPlanContext, matchContinuedTaskPlan } from '../task-plan-runs'
 import { getSessionTasks, updateSessionTasks } from '../session-tasks'
 import type { SessionTasksUpdate } from '../../contracts/session-task'
 import type { TaskPlanSnapshot } from '../../contracts/task-plan'
 import type { Server, Socket } from 'socket.io'
 import { createHash, randomUUID } from 'crypto'
+import { isStudioRunnerDaemon, studioRunnerClient } from '../../public/runner'
 import {
   chatEkkoAgentReasoningText as agentReasoningText,
   createChatEkkoAuthorizedProviderFetch as createAuthorizedProviderFetch,
@@ -482,6 +484,51 @@ async function handleEkkoAgentRunImpl(
   if (storedSession && !storedSession.studio_user_id && authenticatedUserId) {
     updateSession(sessionId, { studio_user_id: studioSessionAccount(storedSession) || authenticatedUserId })
   }
+
+  if (!isStudioRunnerDaemon() && studioRunnerClient.isConnected() && !data.onEvent) {
+    const { onEvent: _omitOnEvent, ...wireData } = data
+    abortController.signal.addEventListener('abort', () => {
+      if (studioRunnerClient.isConnected()) {
+        studioRunnerClient.fire('ekko.abort', { sessionId })
+      }
+    }, { once: true })
+    state.ekkoBoundaryInterrupt = (expectedRunId: string) => {
+      studioRunnerClient.fire('ekko.requestBoundaryInterrupt', { sessionId, expectedRunId, profile })
+      return { status: 'accepted', runId: expectedRunId, phase: 'model', guarantee: 'strict' }
+    }
+    await new Promise<void>((resolve, reject) => {
+      let done = false
+      const finish = (err?: Error) => {
+        if (done) return
+        done = true
+        unsubscribe()
+        if (err) reject(err)
+        else resolve()
+      }
+      const unsubscribe = studioRunnerClient.onEvent(frame => {
+        if (frame.sessionId !== sessionId) return
+        if (frame.completed || frame.event === 'run.completed' || frame.event === 'run.failed' || frame.event === 'abort.completed') {
+          finish()
+        }
+      })
+      void studioRunnerClient.call('ekko.run', {
+        data: wireData,
+        profile,
+        source: state.source,
+        userId: authenticatedUserId ? Number(authenticatedUserId) : undefined,
+        skipUserMessage,
+        backgroundContinuationContext,
+      }, 15000).catch(err => finish(err instanceof Error ? err : new Error(String(err))))
+    })
+    if (state.abortController === abortController) state.abortController = undefined
+    state.ekkoBoundaryInterrupt = undefined
+    if (!dequeueNextQueuedRun(socket, sessionId, profile)) {
+      state.isWorking = false
+      state.isAborting = false
+      state.profile = undefined
+    }
+    return
+  }
   const modelConfig = await resolveBridgeRunModelConfig({
     profile,
     sessionModel: storedSession?.model,
@@ -539,13 +586,6 @@ async function handleEkkoAgentRunImpl(
   const shouldPersistUserMessage = !skipUserMessage && displayInput !== null
   const now = Math.floor(Date.now() / 1000)
   const mcpServers = data.resolved_mcp_servers ?? resolveEkkoMcpServers(profile, data.mcpServers || data.mcp_servers)
-  const instructions = [
-    String(data.instructions || '').trim(),
-    studioMcpUsageGuidelines(studioMcpCapabilities(mcpServers)),
-  ].filter(Boolean).join('\n\n')
-  const instructionMessages: AgentMessage[] = instructions
-    ? [{ role: 'system', content: instructions }]
-    : []
   const sessionSource = data.session_source === 'global_agent' || data.source === 'global_agent'
     ? 'global_agent'
     : data.session_source === 'group_chat' || data.source === 'group_chat'
@@ -553,6 +593,19 @@ async function handleEkkoAgentRunImpl(
       : data.session_source === 'workflow' || data.source === 'workflow'
         ? 'workflow'
         : 'builtin_agent'
+  const isScopedEkkoSession = !isPersonSession(sessionId) && !['group_chat', 'workflow', 'global_agent'].includes(sessionSource)
+  const previousTaskPlan = isScopedEkkoSession ? latestTaskPlan(sessionId) : undefined
+  const unfinishedPlanHint = isScopedEkkoSession ? formatUnfinishedPlanContext(previousTaskPlan, 'update_plan', false).trim() : ''
+  const openGoalsHint = isScopedEkkoSession ? formatOpenSessionTasksContext(getSessionTasks(sessionId), 'update_session_tasks').trim() : ''
+  const instructions = [
+    String(data.instructions || '').trim(),
+    studioMcpUsageGuidelines(studioMcpCapabilities(mcpServers)),
+    unfinishedPlanHint,
+    openGoalsHint,
+  ].filter(Boolean).join('\n\n')
+  const instructionMessages: AgentMessage[] = instructions
+    ? [{ role: 'system', content: instructions }]
+    : []
   const permissionMode = resolveEffectiveAgentPermissionMode({
     requested: data.permission_mode,
     stored: storedSession?.permission_mode,
@@ -707,17 +760,27 @@ async function handleEkkoAgentRunImpl(
     { role: 'user', content: inputText },
   ]).inputTokens
 
-  const toTaskPlanSnapshot = (plan: any): TaskPlanSnapshot => ({
-    session_id: sessionId,
-    run_id: plan.runId,
-    plan_id: plan.planId,
-    revision: plan.revision,
-    execution_state: plan.executionState,
-    explanation: plan.explanation,
-    plan: plan.plan,
-    created_at: plan.createdAt,
-    updated_at: plan.updatedAt,
-  })
+  let continuedPlanLink: { sourcePlanId: string; targetPlanId: string; revisionOffset: number } | null | undefined
+  const toTaskPlanSnapshot = (plan: any): TaskPlanSnapshot => {
+    if (continuedPlanLink === undefined && isScopedEkkoSession && Array.isArray(plan?.plan)) {
+      const matched = matchContinuedTaskPlan(previousTaskPlan, plan.plan, Boolean(data.background_delegation_id))
+      continuedPlanLink = matched
+        ? { sourcePlanId: String(plan.planId || ''), targetPlanId: matched.plan_id, revisionOffset: matched.revision }
+        : null
+    }
+    const useContinued = Boolean(continuedPlanLink && String(plan?.planId || '') === continuedPlanLink.sourcePlanId)
+    return {
+      session_id: sessionId,
+      run_id: plan.runId,
+      plan_id: useContinued ? continuedPlanLink!.targetPlanId : plan.planId,
+      revision: useContinued ? continuedPlanLink!.revisionOffset + Number(plan.revision || 0) : plan.revision,
+      execution_state: plan.executionState,
+      explanation: plan.explanation,
+      plan: plan.plan,
+      created_at: plan.createdAt,
+      updated_at: plan.updatedAt,
+    }
+  }
   state.nativeUsageSource = undefined
   let interruptedMessagePersisted = false
   let assistantText = ''
@@ -1359,7 +1422,7 @@ async function handleEkkoAgentRunImpl(
       userId: authenticatedUserId,
       sessionId,
       profileId: profile,
-      ...(!isPersonSession(sessionId) && !['group_chat', 'workflow', 'global_agent'].includes(sessionSource) && !data.background_delegation_id ? {
+      ...(isScopedEkkoSession ? {
         listSessionTasks: () => {
           assertSessionGoalsActive()
           return getSessionTasks(sessionId)

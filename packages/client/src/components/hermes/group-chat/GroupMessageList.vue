@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { agentSupportsSurface } from '@/utils/agent-catalog'
 import { AGENT_OPTIONS } from '@/utils/agent-options'
+import { filterVisibleAgentOptions, loadHiddenChatAgents } from '@/utils/hidden-chat-agents'
 import { chatSessionAgentAvatar } from '@/utils/chat-agent-avatar'
 import { computed, onMounted, onBeforeUnmount, ref, watch, nextTick } from 'vue'
 import { NButton, NCheckbox, NDropdown, NModal, NSpin } from 'naive-ui'
@@ -35,7 +36,7 @@ const { t } = useI18n()
 const { toolTraceVisible } = useToolTraceVisibility()
 const listRef = ref<InstanceType<typeof VirtualMessageList> | null>(null)
 const showScrollBottomButton = ref(false)
-const emptyStateAgents = computed(() => AGENT_OPTIONS.filter(option => agentSupportsSurface(option.value, 'group-chat')).map(option => ({
+const emptyStateAgents = computed(() => filterVisibleAgentOptions(AGENT_OPTIONS.filter(option => agentSupportsSurface(option.value, 'group-chat'))).map(option => ({
     id: option.value,
     name: option.label,
     src: chatSessionAgentAvatar({ agent: option.value }).src,
@@ -241,6 +242,7 @@ watch(() => displayMessages.value.map(msg =>
 })
 
 onMounted(async () => {
+    void loadHiddenChatAgents().catch(() => {})
     if (!store.currentRoomId || displayMessages.value.length === 0) return
     pendingInitialBottomRoomId = null
     await nextTick()

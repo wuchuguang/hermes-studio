@@ -25,6 +25,7 @@ import {
   type AppConnectionTokenStatus,
   type AppConnectionType,
 } from '../repositories/app-connections-store'
+import { isWebSessionActive } from '../repositories/web-login-store'
 
 export interface AuthenticatedUser {
   id: number
@@ -53,6 +54,8 @@ interface JwtPayload {
   app_device_code?: string
   app_connection_type?: AppConnectionType
   app_token_id?: string
+  sid?: string
+  token_epoch?: number
   aud: 'hermes-studio'
   iat: number
   exp: number
@@ -67,6 +70,7 @@ declare module 'koa' {
     serverTokenAuth?: boolean
     modelApiKey?: { id: string; models: string[] }
     modelGateway?: { userId: number; profile: string; sessionId?: string }
+    webSessionId?: string
   }
 }
 
@@ -177,6 +181,7 @@ export function signUserJwt(
   now = Date.now(),
   expiresSeconds = DEFAULT_EXPIRES_SECONDS,
   purpose: 'interactive' | 'model_run' = 'interactive',
+  session?: { sid: string; tokenEpoch: number },
 ): string {
   const iat = Math.floor(now / 1000)
   const payload: JwtPayload = {
@@ -188,6 +193,7 @@ export function signUserJwt(
     aud: JWT_AUDIENCE,
     iat,
     exp: iat + expiresSeconds,
+    ...(session ? { sid: session.sid, token_epoch: session.tokenEpoch } : {}),
   }
   const header = base64UrlJson({ alg: 'HS256', typ: 'JWT' })
   const body = base64UrlJson(payload)
@@ -260,6 +266,27 @@ export async function issueUserJwt(user: Pick<UserRecord, 'id' | 'username' | 'r
   return signUserJwt(user, secret, Date.now(), getUserJwtExpiresSeconds())
 }
 
+export async function issueSessionJwt(
+  user: Pick<UserRecord, 'id' | 'username' | 'role' | 'token_epoch'>,
+  sessionId: string,
+  expiresSeconds: number,
+): Promise<string> {
+  const secret = await getJwtSecret()
+  return signUserJwt(user, secret, Date.now(), expiresSeconds, 'interactive', {
+    sid: sessionId,
+    tokenEpoch: user.token_epoch ?? 0,
+  })
+}
+
+function browserSessionAllows(payload: JwtPayload, user: UserRecord): boolean {
+  if (payload.type !== 'access') return true
+  const tokenEpoch = payload.token_epoch ?? 0
+  const userEpoch = user.token_epoch ?? 0
+  if (tokenEpoch !== userEpoch) return false
+  if (payload.purpose === 'model_run' || !payload.sid) return true
+  return isWebSessionActive(payload.sid, user.id)
+}
+
 export async function issueAppJwt(
   user: Pick<UserRecord, 'id' | 'username' | 'role'>,
   deviceCode: string,
@@ -326,7 +353,7 @@ export async function authenticateUserToken(token: string, interactiveOnly = fal
   )) return null
 
   const user = findUserById(payload.sub)
-  if (!user || user.status !== 'active') return null
+  if (!user || user.status !== 'active' || !browserSessionAllows(payload, user)) return null
   return toAuthenticatedUser(user)
 }
 
@@ -503,6 +530,11 @@ export async function requireUserJwt(ctx: Context, next: Next): Promise<void> {
     ctx.body = { error: 'User is disabled or does not exist' }
     return
   }
+  if (!browserSessionAllows(payload, user)) {
+    ctx.status = 401
+    ctx.body = { error: 'Unauthorized' }
+    return
+  }
 
   if (workerRefs.length) {
     try { for (const id of workerRefs) ownedPersonTaskSession(user.id, id) }
@@ -515,6 +547,7 @@ export async function requireUserJwt(ctx: Context, next: Next): Promise<void> {
   }
   if (personRefs.length) ctx.state.personSession = getSession(personRefs[0])
   ctx.state.user = toAuthenticatedUser(user)
+  if (payload.sid) ctx.state.webSessionId = payload.sid
   // Legacy access JWTs cannot distinguish a browser login from a model run.
   ctx.state.interactiveLogin = isInteractiveLogin(payload)
   ctx.state.agentRunCredential = payload.purpose === 'model_run'

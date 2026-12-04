@@ -1,6 +1,6 @@
 import { socketEndpoint } from '@/utils/deployment-url'
 import { io, type Socket } from 'socket.io-client'
-import { getActiveProfileName, getApiKey, getBaseUrlValue } from '../client'
+import { getActiveProfileName, getBaseUrlValue, socketAuth } from '../client'
 import type { WorkflowRecord, WorkflowRunRecord } from './workflows'
 
 export type WorkflowRuntimeState = 'idle' | 'queued' | 'running' | 'pending_approval' | 'completed' | 'skipped' | 'failed' | 'approval_rejected' | 'canceled'
@@ -49,7 +49,7 @@ export function connectWorkflowSocket(profile?: string | null): Socket {
   socketProfile = nextProfile
   socket = io(socketEndpoint(getBaseUrlValue(), '/workflow').url, {
     path: socketEndpoint(getBaseUrlValue(), '/workflow').path,
-    auth: { token: getApiKey() },
+    auth: socketAuth(() => ({ profile: nextProfile })),
     query: { profile: nextProfile },
     transports: ['websocket', 'polling'],
     reconnection: true,

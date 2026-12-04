@@ -12,6 +12,7 @@ export interface MessageQueueFloatItem {
 const props = withDefaults(defineProps<{
   items: MessageQueueFloatItem[]
   testId?: string
+  canAppend?: boolean
   canInsert?: boolean
   canRemove?: boolean
   removeDisabled?: boolean
@@ -20,6 +21,7 @@ const props = withDefaults(defineProps<{
   removeTitle?: string | ((item: MessageQueueFloatItem) => string)
 }>(), {
   testId: undefined,
+  canAppend: false,
   canInsert: false,
   canRemove: true,
   removeDisabled: false,
@@ -29,6 +31,7 @@ const props = withDefaults(defineProps<{
 })
 
 const emit = defineEmits<{
+  append: [id: string]
   insert: [id: string]
   remove: [id: string]
 }>()
@@ -66,6 +69,19 @@ function resolvedRemoveTitle(item: MessageQueueFloatItem): string {
         <span class="queue-index">{{ item.position || index + 1 }}</span>
         <span v-if="item.secondary" class="queue-agent">{{ item.secondary }}</span>
         <span class="queue-text">{{ item.text }}</span>
+        <button
+          v-if="canAppend"
+          type="button"
+          class="queue-append"
+          :title="t('chat.appendQueuedMessage')"
+          :aria-label="t('chat.appendQueuedMessage')"
+          @click="emit('append', item.id)"
+        >
+          <svg width="13" height="13" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round">
+            <path d="M12 5v14" />
+            <path d="M5 12h14" />
+          </svg>
+        </button>
         <button
           v-if="canInsert"
           type="button"
@@ -217,6 +233,7 @@ function resolvedRemoveTitle(item: MessageQueueFloatItem): string {
   font-size: calc(var(--font-size-base, 14px) * 12 / 14);
 }
 
+.queue-append,
 .queue-insert,
 .queue-remove {
   flex: 0 0 auto;
@@ -233,6 +250,7 @@ function resolvedRemoveTitle(item: MessageQueueFloatItem): string {
   transition: all $transition-fast;
 }
 
+.queue-append,
 .queue-insert {
   color: var(--accent-info);
 

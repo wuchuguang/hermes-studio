@@ -5,6 +5,8 @@ import PageLoading from '@/components/common/PageLoading.vue'
 import PageHeader from '@/components/layout/PageHeader.vue'
 import PluginAgentsPanel from '@/components/plugins/PluginAgentsPanel.vue'
 import AgentManagerCard from '@/components/coding-agents/AgentManagerCard.vue'
+import ChatAgentVisibilitySwitch from '@/components/coding-agents/ChatAgentVisibilitySwitch.vue'
+import { loadHiddenChatAgents } from '@/utils/hidden-chat-agents'
 import DshManagementStatus from '@/components/coding-agents/dsh/DshManagementStatus.vue'
 import { studioAgentAction, type AgentUpdate } from '@/api/studio/agents'
 import type { RouteLocationRaw } from 'vue-router'
@@ -856,6 +858,7 @@ function codingAgentDescription(agent: CodingAgentCard): string {
 }
 
 onMounted(() => {
+  void loadHiddenChatAgents().catch(() => {})
   managerMounted = true
   window.addEventListener('focus', checkExternalCliInstallation)
   document.addEventListener('visibilitychange', checkExternalCliInstallation)
@@ -963,6 +966,9 @@ onUnmounted(() => {
                 <template #badges>
                   <NTag type="success" size="small" :bordered="false">{{ t('agentManager.builtIn') }}</NTag>
                 </template>
+                <template #controls>
+                  <ChatAgentVisibilitySwitch agent-id="ekko-agent" />
+                </template>
                 <template #actions>
                   <NButton
                     secondary
@@ -994,6 +1000,9 @@ onUnmounted(() => {
                   </NTag>
                 </template>
 
+                <template #controls>
+                  <ChatAgentVisibilitySwitch agent-id="hermes" />
+                </template>
                 <template #actions>
                   <NButton
                     secondary
@@ -1039,6 +1048,9 @@ onUnmounted(() => {
                 @sign-in="openLoginModal(agent)"
                 @open-quota="openQuotaModal(agent)"
               >
+                <template #controls>
+                  <ChatAgentVisibilitySwitch :agent-id="agent.id" />
+                </template>
                 <template v-if="agent.id === 'dsh'" #summary>
                   <div class="dsh-version-summary" data-testid="dsh-version-summary">
                     <span :title="t('dshVersions.pinned', { version: toolStatus('dsh')?.compatibility?.pinnedVersion || t('dshVersions.notPinned') })">{{ dshPinLabel }}</span>

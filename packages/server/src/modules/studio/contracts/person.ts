@@ -41,12 +41,17 @@ export interface PersonSettings {
   model: PersonSelection | null
   reasoningEffort: string
   defaultAgentId: string | null
+  defaultModel?: PersonSelection | null
+  defaultReasoningEffort?: string
+  defaultNewBotAgentId?: string | null
   timezone: string
   maxSteps: number
   compressionThreshold: number | null
   agents: PersonAgentPreset[]
   maxConcurrentTasks: number
   taskTimeoutMinutes: number
+  stallTimeoutMinutes?: number
+  maxTaskCostUsd?: number
 }
 export interface PersonTask {
   id: string
@@ -92,16 +97,32 @@ export interface PersonInteraction {
   state: 'pending' | 'answered' | 'expired'; answer: string; answered_by: string
   revision: number; created_at: number
 }
+export interface PersonScheduleOccurrence {
+  id: string
+  scheduled_at: number
+  state: string
+  execution_id: string | null
+  flow_id: string | null
+  error: string | null
+}
 export interface PersonSchedule {
   session_title?: string | null; bot_type?: string | null; task_title?: string | null; task_goal?: string | null
   id: string; owner_user_id: number; mode: 'assistant' | 'worker'; task_id: string | null
   session_id: string; title: string; goal: string; kind: 'once' | 'cron'; expression: string
   timezone: string; next_at: number; state: 'active' | 'paused' | 'cancelled' | 'exhausted'
   revision: number; misfire: 'skip' | 'run_latest'; created_at: number
+  run_count?: number
+  last_run_at?: number | null
+  last_state?: string | null
+  last_error?: string | null
+  recent_occurrences?: PersonScheduleOccurrence[]
 }
 export const PERSON_DEFAULTS: PersonSettings = {
-  model: null, reasoningEffort: '', defaultAgentId: null, timezone: 'Asia/Shanghai', maxSteps: 12,
+  model: null, reasoningEffort: '', defaultAgentId: null,
+  defaultModel: null, defaultReasoningEffort: '', defaultNewBotAgentId: null,
+  timezone: 'Asia/Shanghai', maxSteps: 12,
   agents: [], maxConcurrentTasks: 6, taskTimeoutMinutes: 60, compressionThreshold: null, workspace: '',
+  stallTimeoutMinutes: 0, maxTaskCostUsd: 0,
 }
 export function personError(message: string, status = 400): Error & { status: number } {
   return Object.assign(new Error(message), { status })

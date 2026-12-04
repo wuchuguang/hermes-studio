@@ -9,6 +9,7 @@ import PageHeader from '@/components/layout/PageHeader.vue'
 import HeaderSidebarToggle from '@/components/layout/HeaderSidebarToggle.vue'
 import HeaderToolPanelToggle from '@/components/layout/HeaderToolPanelToggle.vue'
 import { AGENT_OPTIONS } from "@/utils/agent-options"
+import { filterVisibleAgentOptions, loadHiddenChatAgents, singleSelectableAgent } from "@/utils/hidden-chat-agents"
 import { setSessionPinned } from "@/api/studio/sessions";
 import DshSessionPresetSelect from "@/components/coding-agents/dsh/DshSessionPresetSelect.vue";
 import {
@@ -28,6 +29,7 @@ import {
 } from "@/api/studio/sessions";
 import type { AvailableModelGroup } from "@/api/hermes/system";
 import ModelProtocolModal from '@/components/hermes/models/ModelProtocolModal.vue'
+import SessionModelDialog from './SessionModelDialog.vue'
 import { inferCodingAgentApiMode, normalizeCodingAgentApiMode, type ChatCodingAgentId, type CodingAgentApiMode, type CodingAgentId } from "@/api/coding-agents";
 import { agentInstallationState, fetchAgentAvailabilitySnapshot, type AgentAvailabilitySnapshot } from "@/api/agent-status";
 import { useChatStore, type Session, type Attachment } from "@/stores/hermes/chat";
@@ -38,6 +40,7 @@ import { useFilesStore } from "@/stores/hermes/files";
 import { useToolPanelStore } from "@/stores/hermes/tool-panel";
 import { useSessionBrowserPrefsStore } from "@/stores/hermes/session-browser-prefs";
 import {
+  NBadge,
   NSpin,
   NButton,
   NDrawer,
@@ -75,7 +78,14 @@ import ListActionsMenu from "@/components/layout/ListActionsMenu.vue";
 import OutlinePanel from "./OutlinePanel.vue";
 import ChatToolsPanel from "./ChatToolsPanel.vue";
 import ActiveSubagentsBar from "./ActiveSubagentsBar.vue";
+import ActiveTaskPlanBar from "./ActiveTaskPlanBar.vue";
 import SubagentStreamPanel from "./SubagentStreamPanel.vue";
+import { fetchSessionOpenTaskCount } from "@/api/studio/session-tasks";
+import {
+  CHAT_PREFILL_INPUT_EVENT,
+  buildContinueStepPrompt,
+  findActiveUnfinishedPlan,
+} from "@/utils/chat-experience";
 import { chatSessionAgentAvatar } from "@/utils/chat-agent-avatar";
 import { buildVisibleSessionCategoryGroups, partitionRecentSessions } from "./session-category-groups";
 import { buildSessionCategoryMenuChildren, resolveRecentSessionCategoryLabel } from "./session-category-menu";
@@ -85,8 +95,8 @@ import { getStoredUserId, isStoredSuperAdmin } from "@/api/client"
 import { loadNewChatFormPreferences, saveNewChatFormPreferences, type NewChatFormPreferences } from "@/utils/new-chat-form-preferences"
 import { useDefaultWorkspace } from "@/composables/useDefaultWorkspace"
 import { useChatSurfaceReveal } from "@/composables/useChatSurfaceReveal"
+import { useSessionSearch } from "@/composables/useSessionSearch"
 import { canScopedCodingAgentUseProvider, configuredProviderApiMode, hasConfiguredProviderApiKey, usesServerManagedProviderAuth } from "@/utils/codingAgentProviders"
-import { useCollapsedProviderGroups } from "@/composables/useCollapsedProviderGroups"
 import { OPEN_SUBAGENT_STREAM_EVENT, type OpenSubagentStreamDetail } from "@/utils/hermes/subagent-stream";
 import { desktopBridge, hasDesktopBrowserBridge } from "@/utils/desktop-bridge";
 import { OPEN_DESKTOP_BROWSER_PANEL_EVENT } from "@/utils/desktop-browser";
@@ -119,7 +129,6 @@ const FilePreview = defineAsyncComponent(async () => (await import('@/components
 const chatStore = useChatStore();
 const sessionStates = useSessionReadState(() => props.contentMode === 'chat' && !chatStore.isLoadingMessages ? chatStore.activeSessionId : null);
 const appStore = useAppStore();
-const modelsStore = useModelsStore();
 const profilesStore = useProfilesStore();
 const filesStore = useFilesStore();
 const toolPanelStore = useToolPanelStore();
@@ -153,7 +162,66 @@ const messageListRef = ref<InstanceType<typeof MessageList> | null>(null);
 const chatInputRef = ref<(InstanceType<typeof ChatInput> & {
   addFiles?: (files: File[]) => void;
   focusComposer?: () => void;
+  prefillText?: (text: string) => void;
 }) | null>(null);
+const activeUnfinishedPlan = computed(() => findActiveUnfinishedPlan(chatStore.messages));
+const activeSessionOpenTasksCount = ref(0);
+let openTasksRequestSeq = 0;
+
+async function refreshActiveSessionOpenTasksCount() {
+  const sessionId = chatStore.activeSessionId;
+  if (!sessionId || chatStore.runtimeMode !== 'default' || chatStore.activeSession?.isLocalOnly) {
+    activeSessionOpenTasksCount.value = 0;
+    return;
+  }
+  const reqSeq = ++openTasksRequestSeq;
+  try {
+    const count = await fetchSessionOpenTaskCount(sessionId, chatStore.activeSession?.profile);
+    if (reqSeq === openTasksRequestSeq && chatStore.activeSessionId === sessionId) {
+      activeSessionOpenTasksCount.value = count;
+    }
+  } catch {
+    if (reqSeq === openTasksRequestSeq) activeSessionOpenTasksCount.value = 0;
+  }
+}
+
+watch(
+  [() => chatStore.activeSessionId, () => chatStore.activeSession?.profile, () => chatStore.isStreaming, showSessionTasks],
+  ([sessionId, , streaming, drawerOpen], [, , prevStreaming, prevDrawerOpen]) => {
+    if (!sessionId) {
+      activeSessionOpenTasksCount.value = 0;
+      return;
+    }
+    if (!streaming || prevStreaming || (prevDrawerOpen && !drawerOpen)) {
+      void refreshActiveSessionOpenTasksCount();
+    }
+  },
+  { immediate: true },
+);
+
+function handlePrefillComposer(text: string) {
+  if (!text.trim()) return;
+  chatInputRef.value?.prefillText?.(text);
+}
+
+function handleContinuePlanStep(stepText: string) {
+  handlePrefillComposer(buildContinueStepPrompt(stepText));
+}
+
+function handleWindowChatPrefill(event: Event) {
+  const text = (event as CustomEvent<{ text?: string }>).detail?.text;
+  if (typeof text === 'string' && text.trim()) {
+    handlePrefillComposer(text);
+  }
+}
+
+onMounted(() => {
+  window.addEventListener(CHAT_PREFILL_INPUT_EVENT, handleWindowChatPrefill);
+});
+
+onUnmounted(() => {
+  window.removeEventListener(CHAT_PREFILL_INPUT_EVENT, handleWindowChatPrefill);
+});
 const chatContentWrapperRef = ref<HTMLElement | null>(null);
 const chatMainContentRef = ref<HTMLElement | null>(null);
 useChatSurfaceReveal(chatMainContentRef, () => chatStore.activeSessionId || 'new-chat', () => !chatStore.isLoadingMessages || chatStore.messages.length > 0);
@@ -233,12 +301,65 @@ const selectedSessionKeys = ref<Set<string>>(new Set());
 const showBatchDeleteConfirm = ref(false);
 const isBatchDeleting = ref(false);
 
-const { expanded: showSessions, isMobile } = usePageSidebarState(!props.standalone)
+const SESSION_SIDEBAR_PINNED_KEY = "hermes_session_sidebar_pinned";
+const loadSessionSidebarPinned = (): boolean => {
+  try {
+    return localStorage.getItem(SESSION_SIDEBAR_PINNED_KEY) === "1";
+  } catch {
+    return false;
+  }
+};
+const sessionSidebarPinned = ref<boolean>(loadSessionSidebarPinned());
+const tabletMediaQuery = typeof window === "undefined" ? null : window.matchMedia("(max-width: 1199px)");
+const isTabletViewport = ref<boolean>(tabletMediaQuery?.matches ?? false);
+
+const { expanded: showSessions, isMobile } = usePageSidebarState(
+  !props.standalone && sessionSidebarPinned.value && !isTabletViewport.value,
+);
+const { openSessionSearch } = useSessionSearch();
+
+const isFloatingSidebar = computed(
+  () => !isMobile.value && (isTabletViewport.value || !sessionSidebarPinned.value),
+);
+
+function toggleSessionSidebarPin() {
+  if (isMobile.value || isTabletViewport.value) return;
+  const next = !sessionSidebarPinned.value;
+  sessionSidebarPinned.value = next;
+  try {
+    localStorage.setItem(SESSION_SIDEBAR_PINNED_KEY, next ? "1" : "0");
+  } catch {
+    // Ignore storage errors in restricted environments.
+  }
+  showSessions.value = true;
+}
+
+function handleTabletViewportChange(event: MediaQueryListEvent) {
+  isTabletViewport.value = event.matches;
+  if (event.matches && showSessions.value && !isMobile.value) {
+    showSessions.value = false;
+  }
+}
+
+function handleFloatingSidebarKeydown(event: KeyboardEvent) {
+  if (event.key === "Escape" && isFloatingSidebar.value && showSessions.value) {
+    showSessions.value = false;
+  }
+}
+
+onMounted(() => {
+  tabletMediaQuery?.addEventListener("change", handleTabletViewportChange);
+  window.addEventListener("keydown", handleFloatingSidebarKeydown);
+});
+onUnmounted(() => {
+  tabletMediaQuery?.removeEventListener("change", handleTabletViewportChange);
+  window.removeEventListener("keydown", handleFloatingSidebarKeydown);
+});
 
 const hasPageSidebar = computed(
   () => !props.standalone && currentMode.value === "chat" && props.contentMode === "chat",
 );
-const pageSidebarExpanded = computed(() => hasPageSidebar.value && showSessions.value);
+const pageSidebarExpanded = computed(() => hasPageSidebar.value && showSessions.value && !isFloatingSidebar.value);
 const toolPanelStyle = computed(() => ({
   width: isMobile.value ? "100%" : `min(${toolPanelWidth.value}px, 100%)`,
 }));
@@ -260,14 +381,17 @@ function sessionHref(sessionId: string, profile?: string | null) {
   }).href;
 }
 
-function openSessionInNewTab(sessionId: string, profile = sessionProfile(sessionId)) {
+function openSessionInNewTab(sessionId: string, profile?: string | null) {
   if (typeof window === "undefined") return;
+  const resolvedProfile = (typeof profile === "string" && profile.trim())
+    ? profile.trim()
+    : sessionProfile(sessionId);
   const bridge = desktopBridge();
   if (bridge?.isDesktop && bridge.openChatWindow) {
-    void bridge.openChatWindow(sessionId, profile || undefined);
+    void bridge.openChatWindow(sessionId, resolvedProfile || undefined);
     return;
   }
-  window.open(sessionHref(sessionId, profile), "_blank", "noopener,noreferrer");
+  window.open(sessionHref(sessionId, resolvedProfile), "_blank", "noopener,noreferrer");
 }
 
 function handleOutlineNavigate(target: { messageId: string; anchorId: string }) {
@@ -431,7 +555,7 @@ async function handleSessionClick(
     setCategoryRevealSuppressedSessionId(null);
   }
   chatStore.clearSessionCompletedUnread(sessionId);
-  if (isMobile.value) showSessions.value = false;
+  if (isMobile.value || isFloatingSidebar.value) showSessions.value = false;
   await router.push({
     name: chatStore.runtimeMode === "global_agent" ? "hermes.globalAgentSession" : "hermes.session",
     params: { sessionId },
@@ -558,7 +682,8 @@ function handleOpenDesktopBrowserPanelRequest() {
 }
 
 onMounted(() => {
-  void fetchAgentAvailabilitySnapshot().catch(() => {});
+  void loadHiddenChatAgents().catch(() => {});
+  void ensureNewChatAgentAvailability().catch(() => {});
 
 
 
@@ -866,14 +991,13 @@ const activeSessionModelLabel = computed(() => {
   return appStore.displayModelName(session.model, session.provider);
 });
 
-const headerTitle = computed(() =>
-  currentMode.value === "live"
-    ? t("chat.liveSessions")
-    : activeSessionTitle.value,
-);
-
 const showNewChatModal = ref(false);
 const showNewChatPage = ref(false);
+const headerTitle = computed(() => {
+  if (currentMode.value === "live") return t("chat.liveSessions");
+  if (showNewChatPage.value) return t("chat.newChat");
+  return activeSessionTitle.value;
+});
 const pageLoading = usePageLoadingState();
 const isEmptySingleChat = computed(() =>
   props.contentMode === "chat" && currentMode.value === "chat"
@@ -1070,7 +1194,6 @@ function reconcileSessionModelSelection() {
 }
 
 async function handleSessionModelRefresh() {
-  if (sessionModelSwitching.value) return;
   try {
     await useModelsStore().refreshModelCache();
   } catch {
@@ -1091,6 +1214,7 @@ async function openSessionModelPicker(sessionId: string | null, event?: MouseEve
     sessionModelValue.value = nativeModelPickerId(newChatNativeCatalog.value?.models, newChatNativeSelection.value.model);
     sessionModelProvider.value = `native:${newChatAgent.value}`;
     showSessionModelPicker.value = true;
+    showSessionModelModal.value = true;
     return;
   }
   const requestedSession =
@@ -1129,6 +1253,7 @@ async function openSessionModelPicker(sessionId: string | null, event?: MouseEve
   pendingSessionModelSwitch.value = null;
   showSessionModelModeModal.value = false;
   showSessionModelPicker.value = true;
+  showSessionModelModal.value = true;
 }
 
 function persistNewChatForm() {
@@ -1289,6 +1414,12 @@ function getFolderName(path: string | null): string {
   return parts[parts.length - 1] || path;
 }
 
+const newChatChoiceSummary = computed(() => {
+  const workspace = newChatWorkspace.value ? getFolderName(newChatWorkspace.value) : "";
+  const category = newChatCategoryOptions.value.find(option => option.value === (newChatCategoryId.value ?? 0))?.label || "";
+  return [workspace, category].filter(Boolean).join(" · ");
+});
+
 const mostRecentDefaultWorkspace = computed(() => {
   if (defaultWorkspaces.value.length === 0) return null;
   
@@ -1325,14 +1456,28 @@ const hiddenDefaultWorkspaces = computed(() => {
 
 
 const newChatAgentAvailability = ref<AgentAvailabilitySnapshot | null>(null);
-const newChatAgentOptions = computed(() => AGENT_OPTIONS.filter(option =>
+const newChatAgentOptions = computed(() => filterVisibleAgentOptions(AGENT_OPTIONS.filter(option =>
   option.value === DEFAULT_NEW_CHAT_AGENT
     || (agentInstallationState(newChatAgentAvailability.value, option.value) === "installed" && agentSupportsSurface(option.value, 'chat')),
-));
+)));
 
 function selectPreferredNewChatAgent() {
-  newChatAgent.value = newChatAgentOptions.value.find(option => option.value === preferredNewChatAgent)?.value || DEFAULT_NEW_CHAT_AGENT;
+  const options = newChatAgentOptions.value
+  newChatAgent.value = singleSelectableAgent(options)
+    || options.find(option => option.value === preferredNewChatAgent)?.value
+    || options[0]?.value
+    || DEFAULT_NEW_CHAT_AGENT
 }
+
+watch(newChatAgentOptions, (options) => {
+  const onlyAgent = singleSelectableAgent(options)
+  if (onlyAgent && newChatAgent.value !== onlyAgent) {
+    newChatAgent.value = onlyAgent
+    return
+  }
+  if (options.some(option => option.value === newChatAgent.value)) return
+  selectPreferredNewChatAgent()
+}, { immediate: true })
 
 const newChatApiModeOptions = computed(() => [
   { label: t("codingAgents.protocolOpenAiChat"), value: "chat_completions" },
@@ -1591,24 +1736,40 @@ function ensureNewChatProviderSelection() {
 }
 
 watch(
-  () => [newChatAgent.value, newChatAgentMode.value, newChatProfile.value],
-  () => {
+  () => [newChatAgent.value, newChatAgentMode.value, newChatProfile.value] as const,
+  (current, previous) => {
     ensureNewChatProviderSelection();
-    // Reload workspace data when profile changes
-    if (newChatProfile.value) {
-      initWorkspaceComposable();
-    }
+    // 只有切换 profile 才重新读取工作区。滑动智能体卡片时不能跟着发请求。
+    if (current[2] && current[2] !== previous?.[2]) initWorkspaceComposable();
   },
 );
 
 function isCurrentNewChatOptionsLoad(sequence: number) {
-  return showNewChatModal.value && sequence === newChatOptionsLoadSequence;
+  return (showNewChatPage.value || showNewChatModal.value) && sequence === newChatOptionsLoadSequence;
+}
+
+let newChatAvailabilityRequest: Promise<AgentAvailabilitySnapshot> | null = null;
+
+function ensureNewChatAgentAvailability(): Promise<AgentAvailabilitySnapshot> {
+  if (newChatAgentAvailability.value) return Promise.resolve(newChatAgentAvailability.value);
+  if (!newChatAvailabilityRequest) {
+    newChatAvailabilityRequest = fetchAgentAvailabilitySnapshot()
+      .then(value => {
+        newChatAgentAvailability.value = value;
+        return value;
+      })
+      .finally(() => { newChatAvailabilityRequest = null; });
+  }
+  return newChatAvailabilityRequest;
 }
 
 async function refreshNewChatAgentAvailability(sequence: number) {
   newChatAgentLoading.value = !newChatAgentAvailability.value;
   try {
-    const availability = await fetchAgentAvailabilitySnapshot();
+    const [availability] = await Promise.all([
+      ensureNewChatAgentAvailability(),
+      loadHiddenChatAgents().catch(() => {}),
+    ]);
     if (!isCurrentNewChatOptionsLoad(sequence)) return;
     newChatAgentAvailability.value = availability;
     if (!newChatAgentOptions.value.some(option => option.value === newChatAgent.value)) {
@@ -1672,33 +1833,6 @@ function restoreNewChatForm(saved: NewChatFormPreferences | null) {
   restoringNewChatForm = false;
 }
 
-function openNewChatModal() {
-  const sequence = ++newChatOptionsLoadSequence;
-  isBatchMode.value = false;
-  selectedSessionKeys.value.clear();
-  showBatchDeleteConfirm.value = false;
-  newChatAgentPreset.value = undefined;
-  newChatPresetReady.value = false;
-  if (isMobile.value) showSessions.value = false;
-  showNewChatModal.value = true;
-  newChatCategoryId.value = null;
-  void loadWorkspaceProjects();
-  newChatProfile.value =
-    profilesStore.activeProfileName ||
-    profilesStore.profiles.find((profile) => profile.active)?.name ||
-    profilesStore.profiles[0]?.name ||
-    "default";
-  initWorkspaceComposable();
-  const saved = loadNewChatFormPreferences(getStoredUserId());
-  restoreNewChatForm(saved);
-  if (!saved) newChatWorkspace.value = mostRecentDefaultWorkspace.value || "";
-
-  void refreshNewChatAgentAvailability(sequence);
-  void loadSessionCategories();
-  void loadNewChatProfiles(sequence);
-  void loadNewChatModels(sequence);
-}
-
 async function openNewChatPage(options: { preserveSidebar?: boolean } = {}) {
   if (newChatLoading.value) return;
   if (props.contentMode !== "chat") await router.push({ name: "hermes.chat" });
@@ -1716,8 +1850,8 @@ async function openNewChatPage(options: { preserveSidebar?: boolean } = {}) {
   showBatchDeleteConfirm.value = false;
   newChatAgentPreset.value = undefined;
   newChatPresetReady.value = false;
-  if (isMobile.value) showSessions.value = false;
-  showNewChatModal.value = true;
+  if (isMobile.value || isFloatingSidebar.value) showSessions.value = false;
+  showNewChatModal.value = false;
   newChatCategoryId.value = null;
   void loadWorkspaceProjects();
   newChatProfile.value =
@@ -1733,6 +1867,7 @@ async function openNewChatPage(options: { preserveSidebar?: boolean } = {}) {
   restoreNewChatForm(saved);
   if (isMobile.value && !options.preserveSidebar) showSessions.value = false;
   showNewChatPage.value = true;
+  void nextTick(() => chatInputRef.value?.focusComposer?.());
   void initWorkspaceComposable().then(() => {
     if (isCurrentNewChatOptionsLoad(sequence) && !saved && !newChatWorkspace.value) {
       newChatWorkspace.value = mostRecentDefaultWorkspace.value || "";
@@ -1765,7 +1900,7 @@ async function submitNewChat(text: string, attachments?: Attachment[]): Promise<
   try {
     if (newChatAgent.value === "hermes") {
       try {
-        const status = await fetchAgentAvailabilitySnapshot();
+        const status = await ensureNewChatAgentAvailability();
         if (agentInstallationState(status, "hermes") === "not-installed") {
           showNewChatPage.value = false;
           if (isSuperAdmin.value) {
@@ -1784,7 +1919,7 @@ async function submitNewChat(text: string, attachments?: Attachment[]): Promise<
       try {
         const agentId = newChatAgent.value as CodingAgentId;
         // Reuse the server inventory; probing every CLI's version delays creation.
-        const status = await fetchAgentAvailabilitySnapshot();
+        const status = await ensureNewChatAgentAvailability();
         if (agentInstallationState(status, agentId) !== "installed") {
           const agentName = newChatAgentOptions.value.find(option => option.value === agentId)?.label || agentId;
           message.warning(t("codingAgents.installRequired", { agent: agentName }));
@@ -1851,7 +1986,7 @@ async function confirmNewChat() {
   if (newChatAgent.value === "hermes") {
     newChatLoading.value = true;
     try {
-      const status = await fetchAgentAvailabilitySnapshot();
+      const status = await ensureNewChatAgentAvailability();
       if (agentInstallationState(status, "hermes") === "not-installed") {
         showNewChatModal.value = false;
         if (isSuperAdmin.value) {
@@ -1873,7 +2008,7 @@ async function confirmNewChat() {
     try {
       const agentId = newChatAgent.value as CodingAgentId;
       // Reuse the server inventory; probing every CLI's version delays creation.
-      const status = await fetchAgentAvailabilitySnapshot();
+      const status = await ensureNewChatAgentAvailability();
       if (agentInstallationState(status, agentId) !== "installed") {
         const agentName = newChatAgentOptions.value.find(option => option.value === agentId)?.label || agentId;
         message.warning(t("codingAgents.installRequired", { agent: agentName }));
@@ -1941,7 +2076,10 @@ async function confirmNewChat() {
 }
 
 function sessionProfile(sessionId: string): string | null {
-  return chatStore.sessions.find((session) => session.id === sessionId)?.profile || null;
+  const listed = chatStore.sessions.find((session) => session.id === sessionId)?.profile?.trim();
+  if (listed) return listed;
+  const active = chatStore.activeSession?.id === sessionId ? chatStore.activeSession.profile?.trim() : "";
+  return active || null;
 }
 
 function buildSessionUrl(sessionId: string, profile?: string | null): string {
@@ -2129,7 +2267,7 @@ function handleActiveSessionMenuSelect(key: string) {
     openRenameSession(sessionId);
   } else if (key === "open-link") {
     if (!activeSessionSupportsPersistence.value) return;
-    openSessionInNewTab(sessionId, chatStore.activeSession?.profile || null);
+    openSessionInNewTab(sessionId, sessionProfile(sessionId));
   } else if (key === "copy-id") {
     void copySessionId(sessionId);
   }
@@ -2462,7 +2600,7 @@ async function handleContextMenuSelect(key: string) {
   } else if (key === "copy-id") {
     copySessionId(contextSessionId.value);
   } else if (key === "open-link") {
-    openSessionInNewTab(contextSessionId.value, contextSession.value?.profile || null);
+    openSessionInNewTab(contextSessionId.value, contextSession.value?.profile || sessionProfile(contextSessionId.value));
   } else if (key === "archive") {
     const archivedSession = contextSession.value;
     const ok = await chatStore.archiveSession(contextSessionId.value);
@@ -2715,23 +2853,18 @@ async function handleWorkspaceConfirm() {
 const showSessionModelModal = ref(false);
 const showSessionModelModeModal = ref(false);
 const sessionModelSessionId = ref<string | null>(null);
-const sessionModelSearch = ref("");
-const sessionModelKind = ref<"model" | "moa">("model");
-const {
-  isGroupCollapsed: isSessionModelGroupCollapsed,
-  toggleGroup: toggleSessionModelCollapsedGroup,
-} = useCollapsedProviderGroups();
 const sessionModelValue = ref("");
 const sessionModelProvider = ref("");
-const sessionModelCustomInput = ref("");
-const sessionModelCustomProvider = ref("");
 const sessionModelApiMode = ref<CodingAgentApiMode>("codex_responses");
 const pendingSessionModelSwitch = ref<{ model: string; provider: string } | null>(null);
-const sessionModelSwitching = ref(false);
 
 const sessionModelProfile = computed<string | null>(() => {
   const session = chatStore.sessions.find((s) => s.id === sessionModelSessionId.value);
-  return session?.profile || null;
+  // A draft (new chat) has no session row yet; resolve groups from the new-chat profile
+  // instead of returning null, which would render an empty model list.
+  if (session?.profile) return session.profile;
+  if (sessionModelIsDraft.value) return newChatProfile.value || null;
+  return null;
 });
 
 const sessionModelSession = computed(() =>
@@ -2790,58 +2923,7 @@ const sessionCanUseMoa = computed(() =>
   !isSessionModelCodingAgent.value && Boolean(sessionMoaGroup.value?.models.length),
 );
 
-const sessionModelProviderOptions = computed(() =>
-  sessionModelBaseGroups.value.map((group) => ({ label: group.label, value: group.provider })),
-);
-
-const sessionModelGroupsWithCustom = computed(() =>
-  sessionModelBaseGroups.value.map((group) => ({
-    ...group,
-    models: [
-      ...group.models,
-      ...(appStore.customModels[group.provider] || []).filter(
-        (model) => !group.models.includes(model),
-      ),
-    ],
-  })),
-);
-
-const filteredSessionModelGroups = computed(() => {
-  const query = sessionModelSearch.value.trim().toLowerCase();
-  if (!query) return sessionModelGroupsWithCustom.value;
-  return sessionModelGroupsWithCustom.value
-    .map((group) => ({
-      ...group,
-      models: group.models.filter((model) => {
-        const displayName = appStore.displayModelName(model, group.provider);
-        return model.toLowerCase().includes(query) || displayName.toLowerCase().includes(query);
-      }),
-    }))
-    .filter((group) => group.models.length > 0 || group.label.toLowerCase().includes(query));
-});
-
-const filteredSessionMoaModels = computed(() => {
-  const models = sessionMoaGroup.value?.models || [];
-  const query = sessionModelSearch.value.trim().toLowerCase();
-  return query ? models.filter((model) => model.toLowerCase().includes(query)) : models;
-});
-
-async function openSessionModelModal(sessionId: string) {
-  const requestedSession =
-    chatStore.sessions.find((s) => s.id === sessionId) ||
-    (chatStore.activeSession?.id === sessionId ? chatStore.activeSession : undefined);
-  if (
-    requestedSession?.codingAgentMode === "global" &&
-    Boolean(requestedSession.codingAgentId || requestedSession.source === "coding_agent")
-  ) return;
-  if (appStore.modelGroups.length === 0 && appStore.profileModelGroups.length === 0) {
-    await appStore.loadModels();
-  }
-  refreshSessionModelCatalogInBackground();
-  const session =
-    chatStore.sessions.find((s) => s.id === sessionId) ||
-    (chatStore.activeSession?.id === sessionId ? chatStore.activeSession : undefined);
-  sessionModelSessionId.value = sessionId;
+function syncSessionModelSelection(session: { provider?: string; model?: string } | undefined) {
   const groups = sessionModelBaseGroups.value;
   const providerGroup = session?.provider
     ? groups.find((group) => group.provider === session.provider)
@@ -2854,50 +2936,52 @@ async function openSessionModelModal(sessionId: string) {
       : fallbackGroup?.models[0] || "",
   };
   const usesMoa = session?.provider === "moa" && sessionCanUseMoa.value;
-  sessionModelKind.value = usesMoa ? "moa" : "model";
   sessionModelValue.value = usesMoa
     ? session?.model || ""
     : providerGroup ? session?.model || defaults.model || "" : defaults.model || "";
   sessionModelProvider.value = usesMoa
     ? "moa"
     : providerGroup ? session?.provider || "" : defaults.provider || "";
-  sessionModelCustomProvider.value = usesMoa ? defaults.provider : sessionModelProvider.value;
-  sessionModelSearch.value = "";
-  sessionModelCustomInput.value = "";
-  showSessionModelModal.value = true;
 }
 
-function handleSessionModelKindChange(value: "model" | "moa") {
-  if (sessionModelSwitching.value || (value === "moa" && !sessionCanUseMoa.value)) return;
-  sessionModelKind.value = value;
-  sessionModelSearch.value = "";
+async function openSessionModelModal(sessionId: string) {
+  const requestedSession =
+    chatStore.sessions.find((s) => s.id === sessionId) ||
+    (chatStore.activeSession?.id === sessionId ? chatStore.activeSession : undefined);
+  if (
+    requestedSession?.codingAgentMode === "global" &&
+    Boolean(requestedSession.codingAgentId || requestedSession.source === "coding_agent")
+  ) return;
+  sessionModelSessionId.value = sessionId;
+  syncSessionModelSelection(requestedSession);
+  showSessionModelModal.value = true;
+  if (appStore.modelGroups.length === 0 && appStore.profileModelGroups.length === 0) {
+    await appStore.loadModels();
+  }
+  refreshSessionModelCatalogInBackground();
+  if (!showSessionModelModal.value || sessionModelSessionId.value !== sessionId) return;
+  const session =
+    chatStore.sessions.find((s) => s.id === sessionId) ||
+    (chatStore.activeSession?.id === sessionId ? chatStore.activeSession : undefined);
+  syncSessionModelSelection(session);
 }
 
 function handleHeaderModelClick() {
   if (activeSessionUsesGlobalCodingAgentConfig.value) return;
   const sessionId = chatStore.activeSession?.id;
   if (!sessionId) {
-    openNewChatModal();
+    void openNewChatPage();
     return;
   }
   openSessionModelModal(sessionId);
 }
 
-function toggleSessionModelGroup(provider: string) {
-  if (sessionModelSwitching.value) return;
-  toggleSessionModelCollapsedGroup(provider);
-}
-
-function isCustomSessionModel(model: string, provider: string) {
-  return (appStore.customModels[provider] || []).includes(model);
-}
-
-function sessionModelDisplayName(model: string, provider: string) {
-  return appStore.displayModelName(model, provider);
-}
-
-function sessionModelAlias(model: string, provider: string) {
-  return appStore.getModelAlias(model, provider);
+function handleSessionModelDialogSelect(selection: { provider: string; model: string }) {
+  if (selection.provider === "moa") {
+    void selectSessionMoaPreset(selection.model);
+    return;
+  }
+  void selectSessionModel(selection.model, selection.provider);
 }
 
 function defaultSessionModelApiMode(provider: string): CodingAgentApiMode {
@@ -2911,7 +2995,6 @@ function defaultSessionModelApiMode(provider: string): CodingAgentApiMode {
 }
 
 async function applySessionModelSwitch(model: string, provider: string, apiMode?: CodingAgentApiMode, manualApiMode = false) {
-  if (sessionModelSwitching.value) return;
   if (sessionModelIsDraft.value) {
     if (!showNewChatPage.value || newChatLoading.value) return;
     if (isNewChatGlobalCodingAgent.value) {
@@ -2921,6 +3004,7 @@ async function applySessionModelSwitch(model: string, provider: string, apiMode?
         ? selectNativeModelEffort(newChatNativeCatalog.value?.models, model, newChatComposerReasoningEffort.value)
         : { model, reasoningEffort: model ? nativeCatalogModel(newChatNativeCatalog.value?.models, model)?.reasoningEffort || "" : "" };
       showSessionModelPicker.value = false;
+      showSessionModelModal.value = false;
       return;
     }
     newChatApiModeManual.value = manualApiMode;
@@ -2936,31 +3020,28 @@ async function applySessionModelSwitch(model: string, provider: string, apiMode?
     pendingSessionModelSwitch.value = null;
     showSessionModelModeModal.value = false;
     showSessionModelPicker.value = false;
+    showSessionModelModal.value = false;
     return;
   }
   if (!sessionModelSessionId.value) return;
-  sessionModelSwitching.value = true;
-  try {
-    const ok = await chatStore.switchSessionModel(model, provider, sessionModelSessionId.value, apiMode);
-    if (ok) {
-      sessionModelValue.value = model;
-      sessionModelProvider.value = provider;
-      if (apiMode) sessionModelApiMode.value = apiMode;
-      pendingSessionModelSwitch.value = null;
-      showSessionModelModeModal.value = false;
-      showSessionModelModal.value = false;
-      message.success(t("chat.modelSet"));
-    } else {
-      message.error(t("chat.modelSetFailed"));
-    }
-  } finally {
-    sessionModelSwitching.value = false;
-  }
+  const requestedModel = model;
+  const requestedProvider = provider;
+  const sessionId = sessionModelSessionId.value;
+  sessionModelValue.value = requestedModel;
+  sessionModelProvider.value = requestedProvider;
+  if (apiMode) sessionModelApiMode.value = apiMode;
+  pendingSessionModelSwitch.value = null;
+  showSessionModelModeModal.value = false;
+  showSessionModelModal.value = false;
+  const ok = await chatStore.switchSessionModel(requestedModel, requestedProvider, sessionId, apiMode);
+  if (sessionModelValue.value !== requestedModel || sessionModelProvider.value !== requestedProvider) return;
+  if (ok) message.success(t("chat.modelSet"));
+  else message.error(t("chat.modelSetFailed"));
 }
 
 async function selectSessionModel(model: string, provider: string) {
   const meta = sessionModelBaseGroups.value.find((group) => group.provider === provider)?.model_meta?.[model];
-  if (meta?.disabled || !sessionModelSessionId.value || sessionModelSwitching.value) return;
+  if (meta?.disabled || !sessionModelSessionId.value) return;
   if (isSessionModelScopedCodingAgent.value) {
     const group = sessionModelBaseGroups.value.find(group => group.provider === provider);
     const mode = configuredProviderApiMode(group, model);
@@ -2980,7 +3061,7 @@ async function selectSessionModel(model: string, provider: string) {
 }
 
 async function selectSessionMoaPreset(preset: string) {
-  if (!preset || sessionModelSwitching.value) return;
+  if (!preset) return;
   await applySessionModelSwitch(preset, "moa");
 }
 
@@ -2991,16 +3072,8 @@ async function confirmSessionModelMode() {
 }
 
 function cancelSessionModelMode() {
-  if (sessionModelSwitching.value) return;
   pendingSessionModelSwitch.value = null;
   showSessionModelModeModal.value = false;
-}
-
-async function handleSessionModelCustomSubmit() {
-  const model = sessionModelCustomInput.value.trim();
-  const provider = sessionModelCustomProvider.value;
-  if (!model || !provider || sessionModelSwitching.value) return;
-  await selectSessionModel(model, provider);
 }
 
 // Wait for route cleanup and session loading before opening the empty state;
@@ -3015,13 +3088,16 @@ watch([isEmptySingleChat, () => route.fullPath], ([empty]) => {
     <SessionListSidebar
       v-if="hasPageSidebar"
       :expanded="showSessions"
+      :floating="isFloatingSidebar"
       :navigation="contentMode !== 'chat'"
+      @close="showSessions = false"
     >
       <template #header>
         <PageSidebarNav
           :active="contentMode === 'connections' ? 'connections' : contentMode === 'agents' ? 'agents' : contentMode === 'models' ? 'models' : chatStore.runtimeMode === 'global_agent' ? 'global' : 'chat'"
           :primary-label="t('chat.newChat')"
-          @primary="openNewChatModal"
+          :hide-search="contentMode === 'chat'"
+          @primary="openNewChatPage"
         >
           <template #actions>
             <ListActionsMenu
@@ -3035,7 +3111,21 @@ watch([isEmptySingleChat, () => route.fullPath], ([empty]) => {
               @batch="toggleBatchMode"
             />
             <button
-              v-if="isMobile"
+              v-if="!isMobile && !isTabletViewport && contentMode === 'chat'"
+              class="session-pin-btn"
+              :class="{ active: sessionSidebarPinned }"
+              type="button"
+              :title="sessionSidebarPinned ? t('chat.unpinSidebar') : t('chat.pinSidebar')"
+              :aria-label="sessionSidebarPinned ? t('chat.unpinSidebar') : t('chat.pinSidebar')"
+              :aria-pressed="sessionSidebarPinned"
+              @click="toggleSessionSidebarPin"
+            >
+              <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                <path d="M12 17v5M9 10.76a2 2 0 0 1-1.11 1.79l-1.78.9A2 2 0 0 0 5 15.24V16h14v-.76a2 2 0 0 0-1.11-1.79l-1.78-.9A2 2 0 0 1 15 10.76V7a1 1 0 0 1 1-1 1 1 0 0 0 1-1V4H7v1a1 1 0 0 0 1 1 1 1 0 0 1 1 1z" />
+              </svg>
+            </button>
+            <button
+              v-if="isMobile || isFloatingSidebar"
               class="session-close-btn"
               type="button"
               :aria-label="t('common.close')"
@@ -3086,7 +3176,7 @@ watch([isEmptySingleChat, () => route.fullPath], ([empty]) => {
             :selectable="isBatchMode"
             :selected="isSessionSelected(s)"
             :show-profile="true"
-            :to="sessionHref(s.id)"
+            :to="sessionHref(s.id, s.profile || null)"
             :intercept-modified-navigation="desktopChatWindowAvailable"
             @select="handleSessionClick(s.id)"
             @open-new="openSessionInNewTab(s.id, s.profile || null)"
@@ -3141,7 +3231,7 @@ watch([isEmptySingleChat, () => route.fullPath], ([empty]) => {
               :selected="isSessionSelected(s)"
               :show-profile="true"
               :category-label="recentCategoryLabel(s)"
-              :to="sessionHref(s.id)"
+              :to="sessionHref(s.id, s.profile || null)"
               :intercept-modified-navigation="desktopChatWindowAvailable"
               @select="handleRecentSessionClick(s.id)"
               @open-new="openSessionInNewTab(s.id, s.profile || null)"
@@ -3221,7 +3311,7 @@ watch([isEmptySingleChat, () => route.fullPath], ([empty]) => {
               :selectable="isBatchMode"
               :selected="isSessionSelected(s)"
               :show-profile="true"
-              :to="sessionHref(s.id)"
+              :to="sessionHref(s.id, s.profile || null)"
               :intercept-modified-navigation="desktopChatWindowAvailable"
               @select="handleSessionClick(s.id)"
               @open-new="openSessionInNewTab(s.id, s.profile || null)"
@@ -3445,177 +3535,20 @@ watch([isEmptySingleChat, () => route.fullPath], ([empty]) => {
       </div>
     </NModal>
 
-    <NModal
-      v-model:show="showSessionModelModal"
-      preset="card"
-      :title="t('chat.setModelTitle')"
-      :style="{ width: 'min(480px, calc(100vw - 32px))' }"
-      :mask-closable="!sessionModelSwitching"
-      :close-on-esc="!sessionModelSwitching"
-      :closable="!sessionModelSwitching"
-    >
-      <NSpin :show="sessionModelSwitching" class="session-model-switch-spin">
-        <template #description>{{ t('chat.modelSwitching') }}</template>
-        <div v-if="sessionCanUseMoa" class="session-model-kind-field">
-          <span class="session-model-kind-label">{{ t('chat.modelType') }}</span>
-          <NRadioGroup
-            :value="sessionModelKind"
-            name="session-model-kind"
-            @update:value="handleSessionModelKindChange"
-          >
-            <NRadioButton value="model">{{ t('chat.standardModels') }}</NRadioButton>
-            <NRadioButton value="moa">{{ t('chat.moaPresets') }}</NRadioButton>
-          </NRadioGroup>
-        </div>
-        <div class="session-model-search-row">
-          <NInput
-            v-model:value="sessionModelSearch"
-            :placeholder="t('models.searchPlaceholder')"
-            :disabled="sessionModelSwitching"
-            clearable
-            size="small"
-            class="session-model-search"
-          />
-          <NButton
-            size="tiny"
-            quaternary
-            class="session-model-refresh"
-            :loading="modelsStore.refreshingModelCache"
-            :disabled="sessionModelSwitching"
-            @click="handleSessionModelRefresh"
-          >
-            {{ t('models.refreshFromGateway') }}
-          </NButton>
-        </div>
-        <div v-if="sessionModelKind === 'model'" class="session-model-list" :aria-busy="sessionModelSwitching">
-        <div v-for="group in filteredSessionModelGroups" :key="group.provider" class="session-model-group">
-          <div class="session-model-group-header" @click="toggleSessionModelGroup(group.provider)">
-            <svg
-              class="session-model-group-arrow"
-              :class="{ collapsed: isSessionModelGroupCollapsed(group.provider) }"
-              width="12"
-              height="12"
-              viewBox="0 0 24 24"
-              fill="none"
-              stroke="currentColor"
-              stroke-width="2"
-              stroke-linecap="round"
-              stroke-linejoin="round"
-            >
-              <polyline points="6 9 12 15 18 9" />
-            </svg>
-            <span class="session-model-group-label">{{ group.label }}</span>
-            <span class="session-model-group-count">{{ group.models.length }}</span>
-          </div>
-          <div v-show="!isSessionModelGroupCollapsed(group.provider)" class="session-model-group-items">
-            <div
-              v-for="model in group.models"
-              :key="model"
-              class="session-model-item"
-              :class="{
-                active: model === sessionModelValue && group.provider === sessionModelProvider,
-                disabled: !!group.model_meta?.[model]?.disabled,
-                switching: sessionModelSwitching,
-              }"
-              :aria-disabled="sessionModelSwitching || !!group.model_meta?.[model]?.disabled"
-              :title="group.model_meta?.[model]?.disabled ? t('models.disabledTooltip') : ''"
-              @click="selectSessionModel(model, group.provider)"
-            >
-              <span class="session-model-item-label">
-                <span class="session-model-item-name">{{ sessionModelDisplayName(model, group.provider) }}</span>
-                <span v-if="sessionModelAlias(model, group.provider)" class="session-model-item-id">
-                  {{ t('models.aliasCanonical', { model }) }}
-                </span>
-              </span>
-              <span v-if="group.model_meta?.[model]?.preview" class="session-model-badge-preview">{{ t('models.previewBadge') }}</span>
-              <span v-if="group.model_meta?.[model]?.disabled" class="session-model-badge-disabled">{{ t('models.disabledBadge') }}</span>
-              <span v-if="isCustomSessionModel(model, group.provider)" class="session-model-badge-custom">{{ t('models.customBadge') }}</span>
-              <svg
-                v-if="model === sessionModelValue && group.provider === sessionModelProvider"
-                class="session-model-check"
-                width="14"
-                height="14"
-                viewBox="0 0 24 24"
-                fill="none"
-                stroke="currentColor"
-                stroke-width="2.5"
-                stroke-linecap="round"
-                stroke-linejoin="round"
-              >
-                <polyline points="20 6 9 17 4 12" />
-              </svg>
-            </div>
-          </div>
-        </div>
-        <div v-if="filteredSessionModelGroups.length === 0" class="session-model-empty">
-          {{ sessionModelSearch ? 'No results' : 'No models' }}
-        </div>
-        </div>
-        <div v-else class="session-model-list" :aria-busy="sessionModelSwitching">
-          <div class="session-model-group-items session-moa-items">
-            <div
-              v-for="preset in filteredSessionMoaModels"
-              :key="preset"
-              class="session-model-item"
-              :class="{
-                active: preset === sessionModelValue && sessionModelProvider === 'moa',
-                switching: sessionModelSwitching,
-              }"
-              :aria-disabled="sessionModelSwitching"
-              @click="selectSessionMoaPreset(preset)"
-            >
-              <span class="session-model-item-label">
-                <span class="session-model-item-name">{{ preset }}</span>
-              </span>
-              <svg
-                v-if="preset === sessionModelValue && sessionModelProvider === 'moa'"
-                class="session-model-check"
-                width="14"
-                height="14"
-                viewBox="0 0 24 24"
-                fill="none"
-                stroke="currentColor"
-                stroke-width="2.5"
-                stroke-linecap="round"
-                stroke-linejoin="round"
-              >
-                <polyline points="20 6 9 17 4 12" />
-              </svg>
-            </div>
-          </div>
-          <div v-if="filteredSessionMoaModels.length === 0" class="session-model-empty">
-            {{ t('chat.noMoaPresets') }}
-          </div>
-        </div>
-        <div v-if="sessionModelKind === 'model'" class="session-model-custom">
-          <div class="session-model-custom-row">
-            <NSelect
-              v-model:value="sessionModelCustomProvider"
-              :options="sessionModelProviderOptions"
-              :disabled="sessionModelSwitching"
-              size="small"
-              class="session-model-custom-provider"
-            />
-            <NInput
-              v-model:value="sessionModelCustomInput"
-              :placeholder="t('models.customModelPlaceholder')"
-              :disabled="sessionModelSwitching"
-              size="small"
-              class="session-model-custom-input"
-              @keydown.enter="handleSessionModelCustomSubmit"
-            />
-          </div>
-          <div class="session-model-custom-hint">
-            {{ t('models.customModelHint') }}
-          </div>
-        </div>
-      </NSpin>
-    </NModal>
+    <SessionModelDialog
+      :show="showSessionModelModal"
+      :groups="sessionModelAllGroups"
+      :provider="sessionModelProvider"
+      :model="sessionModelValue"
+      :allow-moa="sessionCanUseMoa"
+      @update:show="(v) => { showSessionModelModal = v; if (!v) sessionModelIsDraft = false }"
+      @select="handleSessionModelDialogSelect"
+      @refresh="handleSessionModelRefresh"
+    />
 
     <ModelProtocolModal
       v-model:show="showSessionModelModeModal"
       v-model:value="sessionModelApiMode"
-      :loading="sessionModelSwitching"
       @cancel="cancelSessionModelMode"
       @confirm="confirmSessionModelMode"
     />
@@ -3897,11 +3830,29 @@ watch([isEmptySingleChat, () => route.fullPath], ([empty]) => {
           <span class="header-session-title" dir="auto">{{ headerTitle }}</span>
         </div>
         <div class="header-actions">
+          <button
+            v-if="currentMode === 'chat'"
+            type="button"
+            class="header-command-trigger"
+            data-theme-surface="input"
+            :title="`${t('chat.commandTrigger')} (${t('chat.searchHint')})`"
+            :aria-label="t('chat.commandTrigger')"
+            @click="openSessionSearch"
+          >
+            <svg width="14" height="14" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+              <circle cx="11" cy="11" r="7" />
+              <path d="m20 20-3.5-3.5" />
+            </svg>
+            <span class="header-command-label">{{ t("chat.commandTrigger") }}</span>
+            <kbd class="header-command-kbd">⌘K</kbd>
+          </button>
           <NTooltip v-if="chatStore.runtimeMode === 'default'" trigger="hover">
             <template #trigger>
-              <NButton class="header-tasks-button" quaternary size="small" circle :aria-label="t('sessionTasks.title')" :aria-expanded="showSessionTasks" aria-haspopup="dialog" @click="openSessionTasks">
-                <template #icon><SessionTaskIcon :size="16" /></template>
-              </NButton>
+              <NBadge :value="activeSessionOpenTasksCount" :max="99" :show="activeSessionOpenTasksCount > 0">
+                <NButton class="header-tasks-button" quaternary size="small" circle :aria-label="t('sessionTasks.title')" :aria-expanded="showSessionTasks" aria-haspopup="dialog" @click="openSessionTasks">
+                  <template #icon><SessionTaskIcon :size="16" /></template>
+                </NButton>
+              </NBadge>
             </template>
             {{ t('sessionTasks.title') }}
           </NTooltip>
@@ -3992,6 +3943,7 @@ watch([isEmptySingleChat, () => route.fullPath], ([empty]) => {
                   @update:value="handleNewChatAgentChange" />
               </template>
                 <div class="new-chat-config-bar">
+                  <p v-if="newChatChoiceSummary" class="new-chat-config-summary">{{ newChatChoiceSummary }}</p>
                   <div class="new-chat-config-actions">
                     <NButton quaternary circle size="small" class="new-chat-config-icon" :disabled="newChatLoading" :title="newChatWorkspace || t('chat.workspace')"
                       :aria-label="t('chat.workspace')" :aria-expanded="showWorkspaceModal && workspaceIsDraft" @click="openNewChatWorkspace">
@@ -4069,6 +4021,10 @@ watch([isEmptySingleChat, () => route.fullPath], ([empty]) => {
               ref="messageListRef"
               :approval-portal-to-body="showRealtimeVoice"
               scroll-scope="chat"
+            />
+            <ActiveTaskPlanBar
+              :summary="activeUnfinishedPlan"
+              @continue-step="handleContinuePlanStep"
             />
             <ActiveSubagentsBar
               :streams="activeSessionSubagentStreams"
@@ -4175,22 +4131,6 @@ watch([isEmptySingleChat, () => route.fullPath], ([empty]) => {
   background-color: $bg-card;
 }
 
-.session-model-search-row {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  margin-bottom: 12px;
-}
-
-.session-model-search {
-  flex: 1;
-  min-width: 0;
-}
-
-.session-model-refresh {
-  flex-shrink: 0;
-}
-
 .workspace-modal-body {
   display: flex;
   flex-direction: column;
@@ -4268,207 +4208,6 @@ watch([isEmptySingleChat, () => route.fullPath], ([empty]) => {
 
 .workspace-extra-empty {
   font-size: 12px;
-  color: $text-muted;
-}
-
-.session-model-kind-field {
-  display: flex;
-  flex-direction: column;
-  gap: 6px;
-  margin-bottom: 12px;
-}
-
-.session-model-kind-label {
-  font-size: 12px;
-  color: $text-muted;
-  font-weight: 500;
-}
-
-.session-model-switch-spin {
-  min-height: 180px;
-}
-
-.session-model-list {
-  max-height: 50vh;
-  overflow-y: auto;
-  scrollbar-width: thin;
-}
-
-.session-model-group {
-  margin-bottom: 4px;
-}
-
-.session-model-group-header {
-  display: flex;
-  align-items: center;
-  gap: 6px;
-  padding: 8px;
-  font-size: 12px;
-  font-weight: 600;
-  color: $text-secondary;
-  cursor: pointer;
-  border-radius: $radius-sm;
-  user-select: none;
-  transition: background-color $transition-fast;
-
-  &:hover {
-    background-color: $bg-secondary;
-  }
-}
-
-.session-model-group-arrow {
-  flex-shrink: 0;
-  transition: transform $transition-fast;
-
-  &.collapsed {
-    transform: rotate(-90deg);
-  }
-}
-
-.session-model-group-label {
-  flex: 1;
-}
-
-.session-model-group-count {
-  font-size: 11px;
-  color: $text-muted;
-  font-weight: 400;
-}
-
-.session-model-group-items {
-  padding-inline-start: 8px;
-}
-
-.session-moa-items {
-  padding-inline-start: 0;
-}
-
-.session-model-item {
-  display: flex;
-  align-items: center;
-  gap: 8px;
-  padding: 7px 10px;
-  font-size: 13px;
-  color: $text-secondary;
-  border-radius: $radius-sm;
-  cursor: pointer;
-  transition: all $transition-fast;
-
-  &:hover {
-    background-color: rgba(var(--accent-primary-rgb), 0.06);
-    color: $text-primary;
-  }
-
-  &.active {
-    color: $accent-primary;
-    font-weight: 500;
-  }
-
-  &.disabled {
-    opacity: 0.45;
-    cursor: not-allowed;
-
-    &:hover {
-      background-color: transparent;
-      color: $text-secondary;
-    }
-  }
-
-  &.switching {
-    cursor: wait;
-  }
-}
-
-.session-model-item-label {
-  flex: 1;
-  min-width: 0;
-  display: flex;
-  flex-direction: column;
-  gap: 2px;
-}
-
-.session-model-item-name,
-.session-model-item-id {
-  overflow: hidden;
-  text-overflow: ellipsis;
-  white-space: nowrap;
-  font-family: $font-code;
-}
-
-.session-model-item-name {
-  font-size: 12px;
-}
-
-.session-model-item-id {
-  color: $text-muted;
-  font-size: 10px;
-  font-weight: 400;
-}
-
-.session-model-check {
-  flex-shrink: 0;
-  color: $accent-primary;
-}
-
-.session-model-badge-preview,
-.session-model-badge-custom,
-.session-model-badge-disabled {
-  flex-shrink: 0;
-  font-size: 9px;
-  font-weight: 600;
-  padding: 1px 5px;
-  border-radius: 3px;
-  margin-inline-end: 4px;
-  letter-spacing: 0.03em;
-}
-
-.session-model-badge-preview {
-  color: #fff;
-  background: #d97706;
-}
-
-.session-model-badge-custom {
-  color: #fff;
-  background: $accent-primary;
-}
-
-.session-model-badge-disabled {
-  color: $text-muted;
-  background: transparent;
-  border: 1px solid $border-color;
-  padding: 0 5px;
-}
-
-.session-model-empty {
-  padding: 24px 0;
-  text-align: center;
-  font-size: 13px;
-  color: $text-muted;
-}
-
-.session-model-custom {
-  margin-top: 12px;
-  padding-top: 12px;
-  border-top: 1px solid $border-color;
-}
-
-.session-model-custom-row {
-  display: flex;
-  gap: 8px;
-}
-
-.session-model-custom-provider {
-  width: 160px;
-  flex-shrink: 0;
-}
-
-.session-model-custom-input {
-  flex: 1;
-}
-
-.session-model-custom-hint {
-  margin-top: 6px;
-  font-size: 11px;
   color: $text-muted;
 }
 
@@ -4680,6 +4419,7 @@ watch([isEmptySingleChat, () => route.fullPath], ([empty]) => {
   }
 }
 .new-chat-config-bar { display: flex; flex-wrap: wrap; align-items: center; justify-content: flex-start; gap: calc(6px * var(--spacing-scale, 1)) calc(12px * var(--spacing-scale, 1)); margin-bottom: 8px; }
+.new-chat-config-summary { margin: 0; min-width: 0; max-width: 100%; overflow: hidden; color: $text-secondary; font-size: calc(var(--font-size-base, 14px) * 12 / 14); line-height: 1.4; text-overflow: ellipsis; white-space: nowrap; }
 .new-chat-config-actions { display: flex; justify-content: flex-start; align-items: center; gap: calc(8px * var(--spacing-scale, 1)); max-width: 100%; }
 .new-chat-config-icon { width: 28px; height: 28px; padding: 0; }
 .new-chat-launch-toggle {
@@ -4958,8 +4698,63 @@ watch([isEmptySingleChat, () => route.fullPath], ([empty]) => {
 .header-actions {
   display: flex;
   align-items: center;
-  gap: 4px;
+  gap: 6px;
   flex-shrink: 0;
+}
+
+.header-command-trigger {
+  display: inline-flex;
+  align-items: center;
+  gap: calc(6px * var(--spacing-scale, 1));
+  height: 28px;
+  padding: 0 calc(10px * var(--spacing-scale, 1));
+  border: var(--border-width, 1px) solid $border-light;
+  border-radius: 999px;
+  background: var(--theme-input-bg, $bg-secondary);
+  color: $text-secondary;
+  font: inherit;
+  font-size: calc(var(--font-size-base, 14px) * 12 / 14);
+  cursor: pointer;
+  white-space: nowrap;
+  transition: border-color $transition-fast, color $transition-fast, background-color $transition-fast;
+
+  &:hover,
+  &:focus-visible {
+    outline: none;
+    border-color: var(--input-border-hover-color);
+    color: $text-primary;
+  }
+}
+
+.header-command-kbd {
+  font-family: var(--font-code, $font-code);
+  font-size: calc(var(--font-size-base, 14px) * 11 / 14);
+  padding: 1px 5px;
+  border-radius: 5px;
+  border: var(--border-width, 1px) solid $border-color;
+  color: $text-muted;
+  line-height: 1.3;
+}
+
+@media (max-width: 1199px) {
+  .header-command-label {
+    display: none;
+  }
+}
+
+@media (max-width: $breakpoint-mobile) {
+  .header-command-trigger {
+    width: 32px;
+    height: 32px;
+    padding: 0;
+    justify-content: center;
+    border-color: transparent;
+    background: transparent;
+  }
+
+  .header-command-kbd {
+    display: none;
+  }
 }
 
 :global(#active-session-actions-menu [role="menuitem"]:focus-visible > .n-dropdown-option-body) {

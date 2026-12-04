@@ -1,3 +1,5 @@
+import { getDb } from '../../infrastructure/database'
+
 /**
  * Transient provider failures (429 / rate limit / quota, 5xx, network resets) must not fail a
  * task outright: the execution is re-queued with backoff and the scheduler claims it again.
@@ -9,8 +11,36 @@ export const TRANSIENT_RETRY_DELAYS_MS = [30_000, 120_000, 480_000]
 export const TRANSIENT_RETRY_MAX = TRANSIENT_RETRY_DELAYS_MS.length
 export type TransientRetryPlan = { transient: false } | { transient: true; attempt: number; retry_at: number | null }
 
-// shortcut: retry counts live in memory and reset on a server restart; a durable counter needs a schema migration
+// Durable SQLite-backed retry counts with in-memory fallback when SQLite is absent in isolated unit tests.
 const attempts = new Map<string, number>()
+
+function readAttempts(executionId: string): number {
+  const cached = attempts.get(executionId)
+  if (cached !== undefined) return cached
+  try {
+    const db = getDb()
+    if (!db) return 0
+    const row = db.prepare('SELECT attempts FROM person_transient_retries WHERE execution_id=?').get(executionId) as { attempts?: number } | undefined
+    const value = Number(row?.attempts || 0)
+    if (value > 0) attempts.set(executionId, value)
+    return value
+  } catch {
+    return 0
+  }
+}
+
+function writeAttempts(executionId: string, count: number) {
+  if (count <= 0) {
+    attempts.delete(executionId)
+    try { getDb()?.prepare('DELETE FROM person_transient_retries WHERE execution_id=?').run(executionId) } catch { /* ignore */ }
+    return
+  }
+  attempts.set(executionId, count)
+  try {
+    getDb()?.prepare('INSERT INTO person_transient_retries(execution_id, attempts, updated_at) VALUES (?,?,?) ON CONFLICT(execution_id) DO UPDATE SET attempts=excluded.attempts, updated_at=excluded.updated_at')
+      .run(executionId, count, Date.now())
+  } catch { /* ignore */ }
+}
 
 export function isTransientProviderError(reason: string): boolean {
   return !NOT_TRANSIENT.test(reason) && TRANSIENT.test(reason)
@@ -19,16 +49,16 @@ export function isTransientProviderError(reason: string): boolean {
 /** attempt = 1..MAX get a retry_at; attempt MAX+1 means "transient but exhausted" (retry_at null). */
 export function planTransientRetry(executionId: string, reason: string, now = Date.now()): TransientRetryPlan {
   if (!isTransientProviderError(reason)) return { transient: false }
-  const attempt = (attempts.get(executionId) || 0) + 1
+  const attempt = readAttempts(executionId) + 1
   if (attempt > TRANSIENT_RETRY_MAX) {
-    attempts.delete(executionId)
+    writeAttempts(executionId, 0)
     return { transient: true, attempt, retry_at: null }
   }
-  attempts.set(executionId, attempt)
+  writeAttempts(executionId, attempt)
   return { transient: true, attempt, retry_at: now + TRANSIENT_RETRY_DELAYS_MS[attempt - 1] }
 }
 
 /** Call when an execution finishes so a later, unrelated failure starts from a clean count. */
 export function forgetTransientRetries(executionId: string) {
-  attempts.delete(executionId)
+  writeAttempts(executionId, 0)
 }

@@ -10,6 +10,10 @@ export interface PersonRequirements {
   return_expectation?: string
   flow?: PersonFlow
   handoff?: { execution_id: string; output: string; message: string }
+  depends_on?: string[]
+  milestone?: string
+  worktree?: { repo_root: string; branch: string; path: string }
+  quiet_on_success?: boolean
 }
 export function personRequirements(task: Pick<PersonTask, 'requirements_json'>): PersonRequirements {
   return JSON.parse(task.requirements_json)

@@ -1,8 +1,11 @@
 import Router from '@koa/router'
 import { requireInteractiveSuperAdmin, requireSuperAdmin } from '../public/auth'
 import * as controller from '../controllers/agents'
+import * as hiddenChatAgents from '../controllers/hidden-chat-agents'
 
 export const studioAgentRoutes = new Router()
+studioAgentRoutes.get('/api/studio/me/hidden-chat-agents', hiddenChatAgents.list)
+studioAgentRoutes.put('/api/studio/me/hidden-chat-agents', hiddenChatAgents.update)
 studioAgentRoutes.get('/api/studio/agents', controller.list)
 studioAgentRoutes.get('/api/studio/agents/:id/status', requireSuperAdmin, controller.status)
 studioAgentRoutes.get('/api/studio/agents/:id/models', controller.models)

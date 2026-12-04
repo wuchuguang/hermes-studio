@@ -1,6 +1,6 @@
 import { socketEndpoint } from '@/utils/deployment-url'
 import { io, type Socket } from 'socket.io-client'
-import { getActiveProfileName, getApiKey, getBaseUrlValue } from '@/api/client'
+import { getActiveProfileName, getBaseUrlValue, socketAuth } from '@/api/client'
 
 export interface PetActivity {
   busy?: boolean
@@ -43,7 +43,7 @@ export function connectPetStateSocket(profile?: string | null): Socket {
   socketProfile = nextProfile
   socket = io(socketEndpoint(getBaseUrlValue(), '/pet-state').url, {
     path: socketEndpoint(getBaseUrlValue(), '/pet-state').path,
-    auth: { token: getApiKey() },
+    auth: socketAuth(() => ({ profile: nextProfile })),
     query: { profile: nextProfile },
     transports: ['websocket', 'polling'],
     reconnection: true,

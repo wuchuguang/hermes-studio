@@ -624,11 +624,11 @@ export class ChatRunSocket {
     return { contextId, finish: (state: 'ended' | 'interrupted' | 'failed') => this.taskPlanRuns.finish(contextId, state) }
   }
 
-  private beginTaskPlanRun(sessionId: string | undefined, profile: string, sessionTasksEnabled = true) {
+  private beginTaskPlanRun(sessionId: string | undefined, profile: string, sessionTasksEnabled = true, backgroundContinuation = false) {
     if (!sessionId) return undefined
     runMcpCredentials.revoke(sessionId)
     this.clarificationRuns.finishSession(sessionId)
-    return this.taskPlanRuns.begin(sessionId, profile, () => this.sessionMap.get(sessionId), undefined, sessionTasksEnabled)
+    return this.taskPlanRuns.begin(sessionId, profile, () => this.sessionMap.get(sessionId), undefined, sessionTasksEnabled, backgroundContinuation)
   }
 
   private finishTaskPlanRun(sessionId: string, event: string, payload?: any, contextId?: string) {
@@ -681,7 +681,7 @@ export class ChatRunSocket {
   private async restoreBridgeRunInteraction(
     sessionId: string,
     profile: string,
-    plan: { contextId: string; planId: string; sessionTasksEnabled: boolean },
+    plan: { contextId: string; planId: string; sessionTasksEnabled: boolean; backgroundContinuation?: boolean },
   ): Promise<void> {
     this.clarificationRuns.begin(plan.contextId, sessionId, profile, () => this.sessionMap.get(sessionId))
     try {
@@ -1350,6 +1350,7 @@ export class ChatRunSocket {
               reasoningEffort: data.reasoning_effort,
               permissionMode: data.permission_mode,
               originSocketId: socket.id,
+              originUserId: Number(socket.data?.user?.id) > 0 ? Number(socket.data.user.id) : undefined,
               authorize: shared ? async () => { await refreshSessionShare(shared, 'input', data.session_id) } : undefined,
               pushTargetId,
             })
@@ -1430,6 +1431,26 @@ export class ChatRunSocket {
         return
       }
       void this.requestQueuedRunInsertion(data.session_id, data.queue_id)
+    })
+
+    socket.on('append_queued_run', (data: { session_id?: string; queue_id?: string }) => {
+      if (!data.session_id || !data.queue_id) return
+      try {
+        requireSocketSessionAccess(data.session_id)
+      } catch {
+        return
+      }
+      void this.requestQueuedRunAppend(socket, data.session_id, data.queue_id)
+    })
+
+    socket.on('append_active_run', (data: { session_id?: string; input?: string; queue_id?: string }) => {
+      if (!data.session_id || typeof data.input !== 'string' || !data.input.trim()) return
+      try {
+        requireSocketSessionAccess(data.session_id)
+      } catch {
+        return
+      }
+      void this.requestActiveRunAppend(socket, data.session_id, data.input, data.queue_id)
     })
 
     socket.on('cancel_queued_run', (data: { session_id?: string; queue_id?: string }) => {
@@ -2170,7 +2191,7 @@ export class ChatRunSocket {
         return
       }
 
-      const planContext = mcpCapabilities.interaction ? this.beginTaskPlanRun(data.session_id, profile, !data.background_delegation_id) : undefined
+      const planContext = mcpCapabilities.interaction ? this.beginTaskPlanRun(data.session_id, profile, true, Boolean(data.background_delegation_id)) : undefined
       if (planContext) data.instructions = [data.instructions, taskPlanRunInstruction()].filter(Boolean).join('\n\n')
       let fullInstructions = data.instructions
         ? `${getSystemPrompt(undefined, { source, mcpCapabilities })}\n${data.instructions}`
@@ -2652,9 +2673,13 @@ export class ChatRunSocket {
       ? buildAppResumeMessagePage(resumePage, options.cachedId)
       : null
     const outboundMessagePage = appMessagePage || resumePage
+    const resolvedProfile = (sessionDetail?.profile && sessionDetail.profile !== 'default')
+      ? sessionDetail.profile
+      : (state.profile || sessionDetail?.profile || undefined)
     socket.emit(options?.event || 'resumed', {
       session_id: sid,
       ...outboundMessagePage,
+      profile: resolvedProfile,
       taskPlans,
       parentSessionId: sessionDetail?.parent_session_id || null,
       forkPointMessageId: sessionDetail?.fork_point_message_id || null,
@@ -2776,8 +2801,26 @@ export class ChatRunSocket {
       state.events = []
       const resumeFrom = registered?.resume
       const planContextId = registered?.plan?.contextId
+      if (!Number(socket?.data?.user?.id)) {
+        const resolvedUserId = (Number(registered?.userId) > 0 ? Number(registered!.userId) : undefined)
+          ?? this.bridgeRunAccountId(sid, profile)
+        if (resolvedUserId) {
+          socket = Object.create(socket, {
+            data: {
+              value: {
+                ...(socket?.data || {}),
+                user: { ...(socket?.data?.user || {}), id: resolvedUserId },
+              },
+              enumerable: true,
+            },
+          }) as Socket
+        }
+      }
       if (registered) {
-        if (registered.queue?.length && !state.queue.length) state.queue = registered.queue as QueuedRun[]
+        if (registered.queue?.length && !state.queue.length) {
+          state.queue = registered.queue as QueuedRun[]
+          this.emitQueuedRunSnapshot(sid, state)
+        }
         // 续读位置与排队消息只在重启后第一次接回时有效，之后以内存状态为准。
         consumeBridgeRunHandover(sid)
         if (registered.plan) {
@@ -3055,7 +3098,7 @@ export class ChatRunSocket {
     if (activeAgent === 'claude-code' || activeAgent === 'codex' || activeAgent === 'pi' || activeAgent === 'grok' || (activeAgent === 'cursor' || (activeAgent === 'antigravity' || isNativeCodingAgent(activeAgent))) || (activeAgent === 'opencode' || activeAgent === 'dsh')) return activeAgent
     if (activeAgent !== 'bridge') return null
     if (state.source === 'coding_agent' || state.source === 'builtin_agent') return null
-    return state.source === 'cli' || state.source === 'global_agent' || (taskRun && state.source === 'api_server') ? 'hermes' : null
+    return state.source === 'cli' || state.source === 'global_agent' || state.source === 'api_server' ? 'hermes' : null
   }
 
   /** Person owns the durable queue; this internal port only interrupts the fenced native turn. */
@@ -3162,6 +3205,160 @@ export class ChatRunSocket {
 
     if (control.runId) {
       await this.activateQueueInsertion(sessionId, control.generation)
+    }
+  }
+
+  private extractAppendableText(input: unknown): string {
+    if (typeof input === 'string') return input.trim()
+    if (Array.isArray(input)) {
+      return input
+        .map(part => {
+          if (typeof part === 'string') return part
+          if (part && typeof part === 'object' && typeof (part as { text?: unknown }).text === 'string') {
+            return (part as { text: string }).text
+          }
+          return ''
+        })
+        .filter(Boolean)
+        .join('\n')
+        .trim()
+    }
+    return ''
+  }
+
+  private async requestQueuedRunAppend(socket: Socket, sessionId: string, queueId: string) {
+    const state = this.sessionMap.get(sessionId)
+    if (!state?.isWorking) {
+      socket.emit('run.append_failed', {
+        event: 'run.append_failed',
+        session_id: sessionId,
+        queue_id: queueId,
+        reason: 'not_running',
+      })
+      return
+    }
+    const runtime = this.queueInsertionRuntime(sessionId, state)
+    if (runtime !== 'hermes') {
+      socket.emit('run.append_failed', {
+        event: 'run.append_failed',
+        session_id: sessionId,
+        queue_id: queueId,
+        reason: 'runtime_unsupported',
+      })
+      return
+    }
+    const index = state.queue.findIndex(item => item.queue_id === queueId && this.isQueueInsertionCandidate(item))
+    if (index < 0) return
+    const item = state.queue[index]
+    const text = this.extractAppendableText(item.input)
+    if (!text) {
+      socket.emit('run.append_failed', {
+        event: 'run.append_failed',
+        session_id: sessionId,
+        queue_id: queueId,
+        reason: 'empty_text',
+      })
+      return
+    }
+
+    try {
+      const res = await this.bridge.steer(sessionId, text, state.profile)
+      if (!res?.accepted) {
+        socket.emit('run.append_failed', {
+          event: 'run.append_failed',
+          session_id: sessionId,
+          queue_id: queueId,
+          reason: String(res?.status || 'rejected'),
+        })
+        return
+      }
+      const currentIdx = state.queue.findIndex(entry => entry.queue_id === queueId)
+      if (currentIdx >= 0) {
+        state.queue.splice(currentIdx, 1)
+      }
+      if (state.queueInsertion?.queueId === queueId) {
+        this.clearQueueInsertion(sessionId, state, 'queued_message_removed')
+      }
+      this.emitQueuedRunSnapshot(sessionId, state)
+      this.nsp.to(`session:${sessionId}`).emit('run.appended', {
+        event: 'run.appended',
+        session_id: sessionId,
+        queue_id: queueId,
+        content: text,
+        mode: typeof res.mode === 'string' ? res.mode : 'steer',
+        timestamp: Date.now(),
+      })
+      logger.info({ sessionId, queueId, mode: res.mode }, '[chat-run-socket] appended queued message to active run')
+    } catch (err) {
+      logger.warn(err, '[chat-run-socket] failed to append queued message for session %s', sessionId)
+      socket.emit('run.append_failed', {
+        event: 'run.append_failed',
+        session_id: sessionId,
+        queue_id: queueId,
+        reason: err instanceof Error ? err.message : String(err),
+      })
+    }
+  }
+
+  private async requestActiveRunAppend(socket: Socket, sessionId: string, input: string, queueId?: string) {
+    const text = input.trim()
+    const resolvedQueueId = queueId || `append_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 8)}`
+    const state = this.sessionMap.get(sessionId)
+    if (!state?.isWorking) {
+      socket.emit('run.append_failed', {
+        event: 'run.append_failed',
+        session_id: sessionId,
+        queue_id: resolvedQueueId,
+        content: text,
+        reason: 'not_running',
+        fallback_to_send: true,
+      })
+      return
+    }
+    const runtime = this.queueInsertionRuntime(sessionId, state)
+    if (runtime !== 'hermes') {
+      socket.emit('run.append_failed', {
+        event: 'run.append_failed',
+        session_id: sessionId,
+        queue_id: resolvedQueueId,
+        content: text,
+        reason: 'runtime_unsupported',
+        fallback_to_send: true,
+      })
+      return
+    }
+    try {
+      const res = await this.bridge.steer(sessionId, text, state.profile)
+      if (!res?.accepted) {
+        socket.emit('run.append_failed', {
+          event: 'run.append_failed',
+          session_id: sessionId,
+          queue_id: resolvedQueueId,
+          content: text,
+          reason: String(res?.status || 'rejected'),
+          fallback_to_send: true,
+        })
+        return
+      }
+      this.nsp.to(`session:${sessionId}`).emit('run.appended', {
+        event: 'run.appended',
+        session_id: sessionId,
+        queue_id: resolvedQueueId,
+        content: text,
+        mode: typeof res.mode === 'string' ? res.mode : 'steer',
+        timestamp: Date.now(),
+      })
+      logger.info({ sessionId, queueId: resolvedQueueId, mode: res.mode }, '[chat-run-socket] appended message to active run')
+    } catch (err) {
+      logger.warn(err, '[chat-run-socket] failed to append message to active run for session %s', sessionId)
+      socket.emit('run.append_failed', {
+        event: 'run.append_failed',
+        session_id: sessionId,
+        queue_id: resolvedQueueId,
+        content: text,
+        reason: err instanceof Error ? err.message : String(err),
+        fallback_to_send: true,
+      })
     }
   }
 
@@ -3403,6 +3600,21 @@ export class ChatRunSocket {
     const runProfile = backgroundContinuationContext?.runtime === 'hermes'
       ? backgroundContinuationContext.profile
       : next.profile || fallbackProfile
+    if (!Number(socket?.data?.user?.id)) {
+      const resolvedUserId = (Number(next.originUserId) > 0 ? Number(next.originUserId) : undefined)
+        ?? this.bridgeRunAccountId(sessionId, runProfile)
+      if (resolvedUserId) {
+        socket = Object.create(socket, {
+          data: {
+            value: {
+              ...(socket?.data || {}),
+              user: { ...(socket?.data?.user || {}), id: resolvedUserId },
+            },
+            enumerable: true,
+          },
+        }) as Socket
+      }
+    }
     let deliverySettled = false
     let deliveryError = 'Result reporting interrupted'
     const execution = this.executeRun(socket, {
@@ -3454,7 +3666,23 @@ export class ChatRunSocket {
       autonomous: next.autonomous,
     }, runProfile, skipUserMessage, backgroundContinuationContext, next.pushTargetId)
     void execution.catch(error => {
-      if (!next.personDelivery && !next.personStageDelivery) { logger.warn(error, 'Queued run failed'); return }
+      if (!next.personDelivery && !next.personStageDelivery) {
+        logger.warn(error, 'Queued run failed')
+        const state = this.sessionMap.get(sessionId)
+        if (state && !state.runId && !state.abortController && !state.activeRunMarker) {
+          state.isWorking = false
+          state.profile = undefined
+          state.source = undefined
+        }
+        this.nsp.to(`session:${sessionId}`).emit('run.failed', {
+          event: 'run.failed',
+          session_id: sessionId,
+          queue_id: next.queue_id,
+          error: error instanceof Error ? error.message : String(error),
+        })
+        this.dequeueNextQueuedRun(socket, sessionId, fallbackProfile)
+        return
+      }
       deliveryError = String(error)
       const state = this.sessionMap.get(sessionId)
       if (state) state.isWorking = false

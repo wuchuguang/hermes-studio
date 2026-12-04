@@ -11,8 +11,36 @@ export interface PersonTask { activity_running?: boolean | number; redirect_stat
 export interface PersonExecutionSummary { id: string; session_id: string; state: string; created_at: number; occurrence_id?: string | null }
 export interface PersonTaskQueueState { protectedQueueId?: string; canInsert?: boolean; canRemove?: boolean; insertion?: { queueId: string; phase: string } | null; insertionError?: string }
 export interface PersonTaskQueueSnapshot extends PersonTaskQueueState { task: PersonTask; pending: { id: string; input: { type: string; text?: string; name?: string }[] }[] }
-export interface PersonSchedule { id: string; mode: 'assistant' | 'worker'; task_id: string | null; session_id: string; session_title?: string | null; bot_type?: string | null; task_title?: string | null; task_goal?: string | null; title: string; goal: string; expression: string; timezone: string; next_at: number; state: string; revision: number }
-export interface PersonMemory { id: string; content: string; revision: number }
+export interface PersonScheduleOccurrence {
+  id: string
+  scheduled_at: number
+  state: string
+  execution_id: string | null
+  flow_id: string | null
+  error: string | null
+}
+export interface PersonSchedule {
+  id: string; mode: 'assistant' | 'worker'; task_id: string | null; session_id: string
+  session_title?: string | null; bot_type?: string | null; task_title?: string | null; task_goal?: string | null
+  title: string; goal: string; kind?: 'once' | 'cron'; expression: string; timezone: string
+  next_at: number; state: string; revision: number; misfire?: 'skip' | 'run_latest'; created_at?: number
+  run_count?: number; last_run_at?: number | null; last_state?: string | null; last_error?: string | null
+  recent_occurrences?: PersonScheduleOccurrence[]
+}
+export interface PersonMemory {
+  id: string
+  content: string
+  revision: number
+  source?: 'local' | 'mcp'
+  bank?: string
+  mcp_id?: number
+  scope?: 'global' | 'project'
+  project?: string | null
+  topic?: string
+  agent?: string
+  pinned?: boolean
+  updated_at?: string
+}
 export interface PersonQuestion { id: string; task_id: string | null; question: string; kind: string; choices_json: string; revision: number }
 export interface PersonTaskReturn { taskId: string; executionId: string; assistantMessageId: string; title: string; summary: string; agent: string; state: 'finished' | 'failed' | 'interrupted'; relatedTasks?: PersonTaskReturn[] }
 export interface PersonGeneralSettings { compressionThreshold: number | null; maxSteps: number; maxConcurrentTasks: number; taskTimeoutMinutes: number; timezone: string }
@@ -65,9 +93,20 @@ export interface PersonSnapshot {
   agent_statuses?: Record<string, AgentRuntimeStatus>
   active_agent_task_count?: number
   session: SessionSummary | null
-  settings: PersonGeneralSettings & { model: PersonModel | null; reasoningEffort: string; defaultAgentId?: string | null; agents: PersonAgentPreset[]; workspace: string }; revision: number; busy: boolean
+  settings: PersonGeneralSettings & {
+    model: PersonModel | null
+    reasoningEffort: string
+    defaultAgentId?: string | null
+    defaultModel?: PersonModel | null
+    defaultReasoningEffort?: string
+    defaultNewBotAgentId?: string | null
+    agents: PersonAgentPreset[]
+    workspace: string
+  }; revision: number; busy: boolean
   history_revision: number; can_clear: boolean
   inherits_global_model: boolean; reasoning_efforts: string[]
+  default_reasoning_efforts?: string[]
+  default_effective_model?: PersonModel | null
   compression: { enabled: boolean; threshold: number; globalThreshold: number }
   contextTokens: number
   tasks: PersonTask[]; schedules: PersonSchedule[]; memories: PersonMemory[]; interactions: PersonQuestion[]; flows?: PersonFlow[]; active_flows?: PersonFlow[]; active_flow_count?: number

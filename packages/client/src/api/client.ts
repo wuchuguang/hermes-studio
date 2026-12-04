@@ -4,6 +4,10 @@ import { invalidateAuth } from './auth-invalidation'
 
 const DEFAULT_BASE_URL = ''
 const ACTIVE_PROFILE_STORAGE_KEY = 'hermes_active_profile_name'
+const REFRESH_TOKEN_KEY = 'hermes_refresh_token'
+let authGeneration = 0
+let refreshPromise: Promise<boolean> | null = null
+let refreshTimer: ReturnType<typeof setTimeout> | null = null
 
 function isDesktopShell(): boolean {
   return typeof window !== 'undefined' &&
@@ -32,21 +36,54 @@ export function getApiKey(): string {
   return localStorage.getItem('hermes_api_key') || ''
 }
 
+export function getRefreshToken(): string {
+  return localStorage.getItem(REFRESH_TOKEN_KEY) || ''
+}
+
 export function setServerUrl(url: string) {
   const previousBase = getBaseUrl()
   localStorage.setItem('hermes_server_url', url)
   if (getBaseUrl() !== previousBase) invalidateAuth()
 }
 
+export function setRefreshToken(token: string) {
+  if (token) localStorage.setItem(REFRESH_TOKEN_KEY, token)
+  else localStorage.removeItem(REFRESH_TOKEN_KEY)
+}
+
+export function rememberLoginTokens(token: string, refreshToken?: string) {
+  if (refreshToken) setRefreshToken(refreshToken)
+  setApiKey(token)
+  scheduleAccessRefresh()
+}
+
+function replaceApiKey(key: string) {
+  localStorage.setItem('hermes_api_key', key)
+  scheduleAccessRefresh()
+}
+
 export function setApiKey(key: string) {
   const changed = getApiKey() !== key
   localStorage.setItem('hermes_api_key', key)
+  scheduleAccessRefresh()
   if (changed) invalidateAuth()
 }
 
 export function clearApiKey() {
+  authGeneration += 1
   localStorage.removeItem('hermes_api_key')
+  localStorage.removeItem(REFRESH_TOKEN_KEY)
+  if (refreshTimer) {
+    clearTimeout(refreshTimer)
+    refreshTimer = null
+  }
   invalidateAuth()
+}
+
+export function socketAuth(extra?: () => Record<string, unknown>) {
+  return (callback: (auth: Record<string, unknown>) => void) => {
+    callback({ ...(extra ? extra() : {}), token: getApiKey() })
+  }
 }
 
 function clearAuthSessionState() {
@@ -256,13 +293,22 @@ export async function request<T>(path: string, options: RequestInit = {}): Promi
   return doRequest<T>(url, path, options, headers)
 }
 
-async function doRequest<T>(url: string, path: string, options: RequestInit, headers: Record<string, string>): Promise<T> {
+async function doRequest<T>(url: string, path: string, options: RequestInit, headers: Record<string, string>, retried = false): Promise<T> {
   const res = await fetch(url, { ...options, headers })
 
   // Global 401 handler — only redirect to login for local BFF endpoints
   // Proxied gateway requests should not trigger logout
   const isLocalBff = !path.startsWith('/api/hermes/v1/') &&
     !path.startsWith('/v1/')
+
+  if (res.status === 401 && isLocalBff && !retried && path !== '/api/auth/refresh') {
+    const refreshed = await refreshAccessToken()
+    if (refreshed) {
+      headers.Authorization = `Bearer ${getApiKey()}`
+      return doRequest<T>(url, path, options, headers, true)
+    }
+    if (getRefreshToken()) throw Object.assign(new Error('Unauthorized'), { status: 401 })
+  }
 
   if (res.status === 401 && isLocalBff) {
     clearAuthSessionState()
@@ -298,3 +344,64 @@ async function doRequest<T>(url: string, path: string, options: RequestInit, hea
 export function getBaseUrlValue(): string {
   return getBaseUrl()
 }
+
+function decodeAccessPayload(token: string): { exp?: number } | null {
+  const payload = token.split('.')[1]
+  if (!payload) return null
+  try {
+    const normalized = payload.replace(/-/g, '+').replace(/_/g, '/')
+    const padded = normalized.padEnd(Math.ceil(normalized.length / 4) * 4, '=')
+    return JSON.parse(atob(padded)) as { exp?: number }
+  } catch {
+    return null
+  }
+}
+
+function scheduleAccessRefresh(minimumDelay = 0) {
+  if (typeof window === 'undefined') return
+  if (refreshTimer) clearTimeout(refreshTimer)
+  const token = getApiKey()
+  const refreshToken = getRefreshToken()
+  if (!token || !refreshToken) return
+  const exp = decodeAccessPayload(token)?.exp
+  const untilRefresh = typeof exp === 'number' ? exp * 1000 - Date.now() - 10 * 60 * 1000 : 60 * 1000
+  const delay = Math.max(minimumDelay, untilRefresh, 0)
+  refreshTimer = setTimeout(() => {
+    void refreshAccessToken().then(ok => {
+      if (!ok && getRefreshToken()) scheduleAccessRefresh(60 * 1000)
+    })
+  }, delay)
+}
+
+export async function refreshAccessToken(): Promise<boolean> {
+  const refreshToken = getRefreshToken()
+  if (!refreshToken) return false
+  if (!refreshPromise) refreshPromise = performAccessRefresh(refreshToken).finally(() => { refreshPromise = null })
+  return refreshPromise
+}
+
+async function performAccessRefresh(refreshToken: string): Promise<boolean> {
+  const generation = authGeneration
+  try {
+    const res = await fetch(`${getBaseUrl()}/api/auth/refresh`, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ refreshToken }),
+    })
+    if (generation !== authGeneration) return false
+    if (res.status === 401 || res.status === 403) {
+      clearApiKey()
+      return false
+    }
+    if (!res.ok) return false
+    const data = await res.json() as { token?: string; refreshToken?: string }
+    if (!data.token || !data.refreshToken || generation !== authGeneration) return false
+    localStorage.setItem(REFRESH_TOKEN_KEY, data.refreshToken)
+    replaceApiKey(data.token)
+    return true
+  } catch {
+    return false
+  }
+}
+
+if (typeof window !== 'undefined') scheduleAccessRefresh()

@@ -102,11 +102,11 @@ function handleNavigate(entry: NavigationEntry) {
 .studio-navigation-rail__item {
   display: grid;
   place-items: center;
-  flex: 0 0 44px;
-  width: 44px;
-  height: 44px;
+  flex: 0 0 42px;
+  width: 42px;
+  height: 42px;
   color: $text-muted;
-  border-radius: $radius-sm;
+  border-radius: 999px;
   text-decoration: none;
   transition: background-color $transition-fast, color $transition-fast;
   -webkit-app-region: no-drag;

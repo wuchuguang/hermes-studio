@@ -1,5 +1,5 @@
 import { io } from 'socket.io-client'
-import { getApiKey, getBaseUrlValue } from '../client'
+import { getBaseUrlValue, socketAuth } from '../client'
 import { onAuthInvalidated } from '../auth-invalidation'
 import { socketEndpoint } from '@/utils/deployment-url'
 import type { RunEvent } from './chat'
@@ -15,7 +15,7 @@ export function observeAccountPending<T>(
 ) {
   const endpoint = socketEndpoint(getBaseUrlValue(), namespace)
   const socket = io(endpoint.url, {
-    forceNew: true, path: endpoint.path, auth: { token: getApiKey() },
+    forceNew: true, path: endpoint.path, auth: socketAuth(),
     query: { pending_interactions: 'account' }, transports: ['websocket', 'polling'],
   })
   if (onUnavailable) socket.on('disconnect', onUnavailable)

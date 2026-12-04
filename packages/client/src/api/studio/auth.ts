@@ -15,24 +15,54 @@ export async function fetchAuthStatus(): Promise<AuthStatus> {
 
 export interface LoginResponse {
   token: string
+  refreshToken?: string
   userId: number
+  sessionId?: string
   theme: UserThemeSettings
 }
 
-export async function loginWithPassword(username: string, password: string): Promise<LoginResponse> {
+export interface LoginPending {
+  pending: true
+  challengeId: string
+  pollToken: string
+  expiresAt: number
+}
+
+export type PasswordLoginResult = LoginResponse | LoginPending
+
+export function isLoginPending(result: PasswordLoginResult): result is LoginPending {
+  return 'pending' in result && result.pending === true
+}
+
+export async function loginWithPassword(username: string, password: string): Promise<PasswordLoginResult> {
   const res = await fetch(deploymentUrl('/api/auth/login'), {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ username, password }),
   })
-  if (!res.ok) {
-    const data = await res.json().catch(() => ({}))
+  const data = await res.json().catch(() => ({}))
+  if (!res.ok && res.status !== 202) {
     const err: any = new Error(data.error || 'Login failed')
+    err.status = res.status
+    err.code = data.code
+    throw err
+  }
+  return data as PasswordLoginResult
+}
+
+export async function pollLoginChallenge(challengeId: string, pollToken: string): Promise<PasswordLoginResult & { status?: string }> {
+  const res = await fetch(deploymentUrl(`/api/auth/login-challenges/${encodeURIComponent(challengeId)}/poll`), {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ pollToken }),
+  })
+  const data = await res.json().catch(() => ({}))
+  if (!res.ok) {
+    const err: any = new Error(data.error || 'Login confirmation failed')
     err.status = res.status
     throw err
   }
-  const data = await res.json()
-  return data as LoginResponse
+  return data
 }
 
 export interface CurrentUser {
@@ -92,7 +122,7 @@ export async function setupPassword(username: string, password: string): Promise
   })
 }
 
-export async function changePassword(currentPassword: string, newPassword: string): Promise<void> {
+export async function changePassword(currentPassword: string, newPassword: string): Promise<LoginResponse> {
   return request('/api/auth/change-password', {
     method: 'POST',
     body: JSON.stringify({ currentPassword, newPassword }),
@@ -199,4 +229,51 @@ export async function unlockAllIps(): Promise<number> {
     method: 'DELETE',
   })
   return res.count
+}
+
+export interface RememberedLoginSession {
+  id: string
+  origin: 'local' | 'remote'
+  ip: string
+  label: string
+  userAgent: string
+  createdAt: number
+  lastSeenAt: number
+  expiresAt: number
+  current: boolean
+}
+
+export interface PendingLoginChallenge {
+  id: string
+  ip: string
+  host: string
+  label: string
+  createdAt: number
+  expiresAt: number
+}
+
+export async function fetchRememberedSessions(): Promise<RememberedLoginSession[]> {
+  const res = await request<{ sessions: RememberedLoginSession[] }>('/api/auth/sessions')
+  return res.sessions
+}
+
+export async function kickRememberedSession(sessionId: string): Promise<{ current: boolean }> {
+  return request(`/api/auth/sessions/${encodeURIComponent(sessionId)}`, { method: 'DELETE' })
+}
+
+export async function kickOtherRememberedSessions(): Promise<LoginResponse> {
+  return request('/api/auth/sessions/revoke-others', { method: 'POST', body: '{}' })
+}
+
+export async function fetchPendingLoginChallenges(): Promise<PendingLoginChallenge[]> {
+  const res = await request<{ challenges: PendingLoginChallenge[] }>('/api/auth/login-challenges')
+  return res.challenges
+}
+
+export async function approvePendingLogin(challengeId: string): Promise<void> {
+  await request(`/api/auth/login-challenges/${encodeURIComponent(challengeId)}/approve`, { method: 'POST', body: '{}' })
+}
+
+export async function denyPendingLogin(challengeId: string): Promise<void> {
+  await request(`/api/auth/login-challenges/${encodeURIComponent(challengeId)}/deny`, { method: 'POST', body: '{}' })
 }

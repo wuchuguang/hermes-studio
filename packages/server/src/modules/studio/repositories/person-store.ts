@@ -42,8 +42,13 @@ export function personOperation<T>(userId: number, key: string, input: unknown, 
   })
 }
 function sharedPersonSettings(settings: Partial<PersonSettings>) {
-  const { workspace, timezone, maxSteps, compressionThreshold, agents, maxConcurrentTasks, taskTimeoutMinutes } = { ...PERSON_DEFAULTS, ...settings }
-  return { workspace, timezone, maxSteps, compressionThreshold, agents, maxConcurrentTasks, taskTimeoutMinutes }
+  const { workspace, timezone, maxSteps, compressionThreshold, agents, maxConcurrentTasks, taskTimeoutMinutes, stallTimeoutMinutes, maxTaskCostUsd, defaultModel, defaultReasoningEffort, defaultNewBotAgentId } = { ...PERSON_DEFAULTS, ...settings }
+  return {
+    workspace, timezone, maxSteps, compressionThreshold, agents, maxConcurrentTasks, taskTimeoutMinutes, stallTimeoutMinutes, maxTaskCostUsd,
+    defaultModel: defaultModel ?? null,
+    defaultReasoningEffort: typeof defaultReasoningEffort === 'string' ? defaultReasoningEffort : '',
+    defaultNewBotAgentId: typeof defaultNewBotAgentId === 'string' && defaultNewBotAgentId.trim() ? defaultNewBotAgentId.trim() : null,
+  }
 }
 export function personSettings(userId: number, sessionId?: string): { settings: PersonSettings; revision: number } {
   const session = sessionId ? requirePersonSession(userId, sessionId) : undefined
@@ -55,9 +60,15 @@ export function personSettings(userId: number, sessionId?: string): { settings: 
   const workspace = !sessionId ? shared.workspace
     : Object.hasOwn(local, 'workspace') ? String(local.workspace ?? '')
       : session?.workspace || shared.workspace || join(getWebUiHome(), 'person', String(userId), 'workspace')
-  const defaultAgentId = sessionId && typeof local.defaultAgentId === 'string' && local.defaultAgentId.trim()
-    ? local.defaultAgentId.trim() : null
-  return { settings: { ...shared, workspace, model: local.model ?? null, reasoningEffort: local.reasoningEffort ?? '', defaultAgentId }, revision: row?.revision || 0 }
+  const validAgentIds = new Set(shared.agents.map(agent => agent.id))
+  const defaultNewBotAgentId = shared.defaultNewBotAgentId && validAgentIds.has(shared.defaultNewBotAgentId)
+    ? shared.defaultNewBotAgentId : null
+  const defaultAgentId = sessionId
+    ? (typeof local.defaultAgentId === 'string' && local.defaultAgentId.trim() ? local.defaultAgentId.trim() : null)
+    : defaultNewBotAgentId
+  const model = sessionId ? (local.model ?? null) : (shared.defaultModel ?? null)
+  const reasoningEffort = sessionId ? (local.reasoningEffort ?? '') : (shared.defaultReasoningEffort ?? '')
+  return { settings: { ...shared, defaultNewBotAgentId, workspace, model, reasoningEffort, defaultAgentId }, revision: row?.revision || 0 }
 }
 export function savePersonSettings(userId: number, settings: PersonSettings, revision: number, workspace?: string, sessionId?: string) {
   return personTransaction(() => savePersonSettingsInTransaction(userId, settings, revision, workspace, sessionId))
@@ -68,6 +79,7 @@ export function savePersonSettingsInTransaction(userId: number, settings: Person
   if (account.revision !== revision) throw personError('Settings changed; reload and retry', 409)
   const validAgentIds = new Set(settings.agents.map(agent => agent.id))
   const defaultAgentId = settings.defaultAgentId && validAgentIds.has(settings.defaultAgentId) ? settings.defaultAgentId : null
+  const defaultNewBotAgentId = settings.defaultNewBotAgentId && validAgentIds.has(settings.defaultNewBotAgentId) ? settings.defaultNewBotAgentId : null
   if (sessionId) {
     requirePersonSession(userId, sessionId)
     personDb().prepare('INSERT INTO person_conversation_settings VALUES (?,?,?) ON CONFLICT(session_id) DO UPDATE SET settings_json=excluded.settings_json')
@@ -82,8 +94,9 @@ export function savePersonSettingsInTransaction(userId: number, settings: Person
         .run(JSON.stringify({ ...local, defaultAgentId: null }), conversation.session_id, userId)
     }
   }
+  const nextShared = { ...settings, defaultNewBotAgentId, ...(sessionId ? { workspace: account.settings.workspace } : {}) }
   personDb().prepare('INSERT INTO person_accounts VALUES (?,?,?) ON CONFLICT(user_id) DO UPDATE SET settings_json=excluded.settings_json,revision=excluded.revision')
-    .run(userId, JSON.stringify(sharedPersonSettings(sessionId ? { ...settings, workspace: account.settings.workspace } : settings)), revision + 1)
+    .run(userId, JSON.stringify(sharedPersonSettings(nextShared)), revision + 1)
   if (workspace) {
     if (!sessionId) throw personError('session_id is required for workspace settings')
     personDb().prepare('UPDATE sessions SET workspace=? WHERE id=? AND CAST(studio_user_id AS TEXT)=?')
@@ -115,13 +128,16 @@ export function getPersonTask(userId: number, id: string): PersonTask {
   if (!task) throw personError('Task not found', 404)
   return task
 }
-export function listPersonTasks(userId: number, search = '', offset = 0, options: { status?: string; order?: string; limit?: number; sessionId?: string; activeOnly?: boolean } = {}): PersonTask[] {
+export function listPersonTasks(userId: number, search = '', offset = 0, options: { status?: string; order?: string; limit?: number; sessionId?: string; activeOnly?: boolean; stateFilter?: 'all' | 'active' | 'blocked' | 'failed' | 'completed' } = {}): PersonTask[] {
   const filters = ['t.owner_user_id=?', 't.bot_id=?']
   const params: (string | number)[] = [userId, `person:${userId}`]
   if (search) { filters.push('(instr(lower(t.title),lower(?))>0 OR instr(lower(t.summary),lower(?))>0)'); params.push(search, search) }
   if (options.sessionId) { filters.push('t.session_id=?'); params.push(options.sessionId) }
   if (options.status) { filters.push('t.status=?'); params.push(options.status) }
-  if (options.activeOnly) filters.push(`(${PERSON_TASK_ACTIVITY_SQL})`)
+  if (options.activeOnly || options.stateFilter === 'active') filters.push(`(${PERSON_TASK_ACTIVITY_SQL})`)
+  else if (options.stateFilter === 'blocked') filters.push("(selected_execution.state IN ('waiting_user','waiting_approval') OR (SELECT a.state FROM person_acceptance a WHERE a.execution_id=selected_execution.id) IN ('repair_required','blocked','awaiting_review'))")
+  else if (options.stateFilter === 'failed') filters.push("t.status!='closed' AND selected_execution.state IN ('failed','interrupted')")
+  else if (options.stateFilter === 'completed') filters.push("t.status='completed'")
   return personDb().prepare(`SELECT t.*, ${taskExecutionColumns}
     FROM session_tasks t ${taskExecutionJoin} WHERE ${filters.join(' AND ')}
     ORDER BY t.updated_at ${options.order === 'oldest' ? 'ASC' : 'DESC'},t.id LIMIT ? OFFSET ?`).all(...params, Math.max(1, Math.min(100, Number(options.limit) || 20)), offset) as unknown as PersonTask[]
@@ -253,12 +269,38 @@ export function answerPersonInteraction(userId: number, id: string, revision: nu
   return { ...question, answer, answered_by: actor, revision: revision + 1, state: 'answered' }
 }
 export function listPersonSchedules(userId: number, sessionId = ''): PersonSchedule[] {
-  return personDb().prepare(`SELECT p.*, s.title AS session_title, s.bot_type,
-    t.title AS task_title, COALESCE(CASE WHEN json_valid(t.requirements_json) THEN json_extract(t.requirements_json, '$.goal') END, t.summary) AS task_goal
+  const db = personDb()
+  const schedules = db.prepare(`SELECT p.*, s.title AS session_title, s.bot_type,
+    t.title AS task_title, COALESCE(CASE WHEN json_valid(t.requirements_json) THEN json_extract(t.requirements_json, '$.goal') END, t.summary) AS task_goal,
+    (SELECT COUNT(*) FROM person_occurrences o WHERE o.schedule_id=p.id) AS run_count
     FROM person_schedules p
     LEFT JOIN sessions s ON s.id=p.session_id AND CAST(s.studio_user_id AS TEXT)=CAST(p.owner_user_id AS TEXT)
     LEFT JOIN session_tasks t ON t.id=p.task_id AND t.owner_user_id=p.owner_user_id AND t.session_id=p.session_id
     WHERE p.owner_user_id=? AND (?='' OR p.session_id=?) ORDER BY p.created_at DESC, p.id DESC`).all(userId, sessionId, sessionId) as unknown as PersonSchedule[]
+  if (!schedules.length) return schedules
+  const occStmt = db.prepare(`SELECT o.id, o.scheduled_at, o.state, o.execution_id, o.flow_id,
+    COALESCE(
+      NULLIF(e.error, ''),
+      (SELECT NULLIF(d.error, '') FROM person_stage_deliveries d WHERE d.flow_id=o.flow_id AND d.error!='' ORDER BY d.updated_at DESC LIMIT 1),
+      (SELECT NULLIF(c.reason, '') FROM person_stage_confirmations c JOIN person_stages st ON st.id=c.stage_id WHERE st.flow_id=o.flow_id AND c.reason!='' ORDER BY c.updated_at DESC LIMIT 1)
+    ) AS error
+    FROM person_occurrences o
+    LEFT JOIN person_executions e ON e.id=o.execution_id
+    WHERE o.schedule_id=?
+    ORDER BY o.scheduled_at DESC, o.rowid DESC
+    LIMIT 10`)
+  return schedules.map(schedule => {
+    const recent = occStmt.all(schedule.id) as unknown as NonNullable<PersonSchedule['recent_occurrences']>
+    const latest = recent[0]
+    return {
+      ...schedule,
+      run_count: Number(schedule.run_count || 0),
+      last_run_at: latest ? latest.scheduled_at : null,
+      last_state: latest ? latest.state : null,
+      last_error: latest?.error || null,
+      recent_occurrences: recent,
+    }
+  })
 }
 
 /** Existing goals with recorded account ownership can be assigned to Person without making a duplicate. */

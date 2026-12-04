@@ -4,6 +4,7 @@ import { readdir } from 'fs/promises'
 
 const MAX_SEARCH_DEPTH = 4
 const MAX_RESULTS = 24
+const MAX_WALK_DIRS = 4000
 // Full-tree walk result cache: keystroke bursts re-query the same tree and
 // home dirs are static on the scale of a picker session. Short TTL only —
 // this is a responsiveness cache, not a consistency mechanism. (No
@@ -42,7 +43,7 @@ async function walkAllDirs(base: string): Promise<DirHit[]> {
   if (cached && now - cached.at <= CACHE_TTL_MS) return cached.hits
 
   async function walk(dir: string, depth: number): Promise<void> {
-    if (hits.length >= MAX_RESULTS || depth > MAX_SEARCH_DEPTH) return
+    if (hits.length >= MAX_WALK_DIRS || depth > MAX_SEARCH_DEPTH) return
     let entries
     try {
       entries = await readdir(dir, { withFileTypes: true })
@@ -50,14 +51,14 @@ async function walkAllDirs(base: string): Promise<DirHit[]> {
       return
     }
     for (const entry of entries) {
-      if (hits.length >= MAX_RESULTS) return
+      if (hits.length >= MAX_WALK_DIRS) return
       if (!entry.isDirectory()) continue
       const name = entry.name
       if (PRUNED_DIR_NAMES.has(name)) continue
       if (name.startsWith('.')) continue
       const full = join(dir, name)
       hits.push({ path: full, name })
-      if (hits.length >= MAX_RESULTS) return
+      if (hits.length >= MAX_WALK_DIRS) return
       if (depth < MAX_SEARCH_DEPTH) await walk(full, depth + 1)
     }
   }
@@ -79,8 +80,8 @@ function hasCjk(s: string): boolean {
  * The tree is walked once per TTL window and filtered per query; CJK
  * queries match from one character.
  */
-export async function searchWorkspaceDirs(query: string): Promise<DirHit[]> {
-  const base = process.env.WORKSPACE_BASE?.trim() || homedir()
+export async function searchWorkspaceDirs(query: string, baseOverride?: string): Promise<DirHit[]> {
+  const base = baseOverride?.trim() || process.env.WORKSPACE_BASE?.trim() || homedir()
   const needle = query.trim().toLowerCase()
   if (!needle || (needle.length < 2 && !hasCjk(needle))) return []
   const all = await walkAllDirs(base)

@@ -1,5 +1,6 @@
 import { randomUUID } from 'node:crypto'
 import { AgentRuntime, AgentToolRegistry } from '../../../ekko-agent/src'
+import { createSkillTools } from '../../../ekko-agent/src/tools/skills'
 import type { AgentRuntimeRunInput, AgentRuntimeBoundaryInterruptRequest, AgentRuntimeContextEstimate } from '../../../ekko-agent/src/runtime/types'
 import type { ModelRequest } from '../../../ekko-agent/src/model/types'
 import type { PersonTaskOrigin } from '../modules/studio/contracts/person'
@@ -36,9 +37,25 @@ export function createPersonAgent(options: PersonChatAgentOptions) {
     taskWait?.observe(tool.name,args,value)
     return { ok: !(value && typeof value === 'object' && 'ok' in value && value.ok === false), content }
   } })
+  if (options.skillDirectory) {
+    for (const tool of createSkillTools(options.skillDirectory)) {
+      registry.register({
+        definition: tool.definition,
+        concurrency: tool.concurrency,
+        async execute(args, context) {
+          options.beforeRequest?.()
+          context?.signal?.throwIfAborted()
+          const result = await tool.execute(args, context)
+          taskWait?.observe(tool.definition.name, args, result)
+          return result
+        },
+      })
+    }
+  }
   const runtime = new AgentRuntime({ tools: registry, systemPrompt: options.systemPrompt,
     memory: options.memory?.service, profileId: options.memory?.identity.profileId,
-    skillsEnabled: false, backgroundDelegationEnabled: false, maxSteps: options.maxSteps, maxModelRetries: 1, modelDefaults: { maxTokens: 2048 } })
+    skillsEnabled: Boolean(options.skillDirectory), skillDirectory: options.skillDirectory,
+    backgroundDelegationEnabled: false, maxSteps: options.maxSteps, maxModelRetries: 1, modelDefaults: { maxTokens: 2048 } })
   // Reuse native tools; only a host-validated task request can enable callback writes.
   for (const name of ['memory_search', 'memory_get', 'memory_write', 'memory_forget']) {
     const tool = registry.get(name)

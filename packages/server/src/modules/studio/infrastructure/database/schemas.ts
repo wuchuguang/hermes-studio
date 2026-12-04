@@ -604,6 +604,49 @@ export const USERS_SCHEMA: Record<string, string> = {
   updated_at: 'INTEGER NOT NULL',
   last_login_at: 'INTEGER',
   avatar: "TEXT NOT NULL DEFAULT ''",
+  token_epoch: 'INTEGER NOT NULL DEFAULT 0',
+}
+
+export const WEB_LOGIN_SESSIONS_TABLE = 'web_login_sessions'
+
+export const WEB_LOGIN_SESSIONS_SCHEMA: Record<string, string> = {
+  id: 'TEXT PRIMARY KEY',
+  user_id: 'INTEGER NOT NULL',
+  refresh_hash: 'TEXT NOT NULL',
+  origin: 'TEXT NOT NULL',
+  ip: 'TEXT NOT NULL',
+  user_agent: 'TEXT NOT NULL',
+  label: 'TEXT NOT NULL',
+  created_at: 'INTEGER NOT NULL',
+  last_seen_at: 'INTEGER NOT NULL',
+  refresh_expires_at: 'INTEGER NOT NULL',
+  idle_expires_at: 'INTEGER NOT NULL',
+  revoked_at: 'INTEGER',
+}
+
+export const WEB_LOGIN_SESSIONS_INDEXES = {
+  idx_web_login_sessions_user: `CREATE INDEX IF NOT EXISTS idx_web_login_sessions_user ON ${WEB_LOGIN_SESSIONS_TABLE}(user_id, revoked_at)`,
+  idx_web_login_sessions_refresh: `CREATE UNIQUE INDEX IF NOT EXISTS idx_web_login_sessions_refresh ON ${WEB_LOGIN_SESSIONS_TABLE}(refresh_hash)`,
+}
+
+export const LOGIN_CHALLENGES_TABLE = 'login_challenges'
+
+export const LOGIN_CHALLENGES_SCHEMA: Record<string, string> = {
+  id: 'TEXT PRIMARY KEY',
+  user_id: 'INTEGER NOT NULL',
+  poll_hash: 'TEXT NOT NULL',
+  status: 'TEXT NOT NULL',
+  ip: 'TEXT NOT NULL',
+  user_agent: 'TEXT NOT NULL',
+  host: 'TEXT NOT NULL',
+  label: 'TEXT NOT NULL',
+  created_at: 'INTEGER NOT NULL',
+  expires_at: 'INTEGER NOT NULL',
+  resolved_at: 'INTEGER',
+}
+
+export const LOGIN_CHALLENGES_INDEXES = {
+  idx_login_challenges_user: `CREATE INDEX IF NOT EXISTS idx_login_challenges_user ON ${LOGIN_CHALLENGES_TABLE}(user_id, status)`,
 }
 
 export const USER_PROFILES_TABLE = 'user_profiles'
@@ -628,6 +671,14 @@ export const USER_NAVIGATION_SCHEMA: Record<string, string> = {
   items_json: "TEXT NOT NULL DEFAULT '[]'",
   schema_version: 'INTEGER NOT NULL DEFAULT 0',
   updated_at: 'INTEGER NOT NULL',
+}
+
+export const USER_HIDDEN_CHAT_AGENTS_TABLE = 'user_hidden_chat_agents'
+
+export const USER_HIDDEN_CHAT_AGENTS_SCHEMA: Record<string, string> = {
+  user_id: 'INTEGER NOT NULL',
+  agent_id: 'TEXT NOT NULL',
+  created_at: `INTEGER NOT NULL DEFAULT (strftime('%s','now'))`,
 }
 export const USER_THEME_PRESETS_TABLE = 'user_theme_presets'
 
@@ -901,6 +952,18 @@ export const GC_ROOMS_SCHEMA: Record<string, string> = {
   agentHandoffEnabled: 'INTEGER NOT NULL DEFAULT 1',
   agentHandoffMaxDepth: 'INTEGER',
   agentHandoffUnlimited: 'INTEGER NOT NULL DEFAULT 0',
+  jevSummaryReviewMode: "TEXT NOT NULL DEFAULT 'inherit'",
+  jevSummaryRevisionMode: "TEXT NOT NULL DEFAULT 'inherit'",
+  jevRoutingMode: "TEXT NOT NULL DEFAULT 'inherit'",
+  routingEngine: "TEXT NOT NULL DEFAULT 'auto'",
+  routingProfile: "TEXT NOT NULL DEFAULT ''",
+  routingProvider: "TEXT NOT NULL DEFAULT ''",
+  routingModel: "TEXT NOT NULL DEFAULT ''",
+  routingApiMode: "TEXT NOT NULL DEFAULT ''",
+  routingIncludeSummary: 'INTEGER',
+  routingContextMessages: 'INTEGER',
+  tokenBudgetLimit: 'INTEGER NOT NULL DEFAULT 0',
+  tokenBudgetUsed: 'INTEGER NOT NULL DEFAULT 0',
 }
 
 export const GC_HANDOFF_CHAINS_TABLE = 'gc_handoff_chains'
@@ -1840,6 +1903,8 @@ export function initAllHermesTables(): void {
 
     // Users and profile access
     syncTable(USERS_TABLE, USERS_SCHEMA)
+    syncTable(WEB_LOGIN_SESSIONS_TABLE, WEB_LOGIN_SESSIONS_SCHEMA, { indexes: WEB_LOGIN_SESSIONS_INDEXES })
+    syncTable(LOGIN_CHALLENGES_TABLE, LOGIN_CHALLENGES_SCHEMA, { indexes: LOGIN_CHALLENGES_INDEXES })
     syncTable(MODEL_API_KEYS_TABLE, MODEL_API_KEYS_SCHEMA, {
       indexes: { idx_model_api_keys_owner: `CREATE INDEX IF NOT EXISTS idx_model_api_keys_owner ON ${MODEL_API_KEYS_TABLE}(user_id)` },
     })
@@ -1849,6 +1914,9 @@ export function initAllHermesTables(): void {
     })
     syncTable(USER_THEMES_TABLE, USER_THEMES_SCHEMA)
     syncTable(USER_NAVIGATION_TABLE, USER_NAVIGATION_SCHEMA)
+    syncTable(USER_HIDDEN_CHAT_AGENTS_TABLE, USER_HIDDEN_CHAT_AGENTS_SCHEMA, {
+      primaryKey: 'user_id, agent_id',
+    })
     syncTable(USER_THEME_PRESETS_TABLE, USER_THEME_PRESETS_SCHEMA, {
       indexes: { idx_user_theme_presets_user: 'CREATE INDEX IF NOT EXISTS idx_user_theme_presets_user ON user_theme_presets(user_id)' },
     })

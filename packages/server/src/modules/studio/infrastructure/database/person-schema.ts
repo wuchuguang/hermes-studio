@@ -95,6 +95,20 @@ export function initPersonTables(db: DatabaseSync): void {
       title TEXT NOT NULL, state TEXT NOT NULL,
       PRIMARY KEY(session_id, assistant_message_id)
     );
+    CREATE TABLE IF NOT EXISTS person_agent_runtime_status (
+      agent_key TEXT PRIMARY KEY,
+      cooldown_until INTEGER,
+      retries INTEGER NOT NULL DEFAULT 0,
+      last_error TEXT NOT NULL DEFAULT '',
+      last_error_at INTEGER,
+      last_finished_at INTEGER,
+      updated_at INTEGER NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS person_transient_retries (
+      execution_id TEXT PRIMARY KEY,
+      attempts INTEGER NOT NULL DEFAULT 0,
+      updated_at INTEGER NOT NULL
+    );
   `)
   const deliveryColumns = db.prepare('PRAGMA table_info(person_deliveries)').all()
   if (!deliveryColumns.some(column => column.name === 'claim_id')) {
@@ -102,6 +116,9 @@ export function initPersonTables(db: DatabaseSync): void {
   }
   if (!deliveryColumns.some(column => column.name === 'wait_for_json')) {
     db.exec("ALTER TABLE person_deliveries ADD COLUMN wait_for_json TEXT NOT NULL DEFAULT '[]'")
+  }
+  if (!deliveryColumns.some(column => column.name === 'retry_count')) {
+    db.exec('ALTER TABLE person_deliveries ADD COLUMN retry_count INTEGER NOT NULL DEFAULT 0')
   }
   const returnColumns = db.prepare('PRAGMA table_info(person_task_returns)').all()
   if (!returnColumns.some(column => column.name === 'development_execution_id')) {

@@ -1139,15 +1139,15 @@ function openAttachmentPreview(attachment: Attachment) {
     min-height: 150px;
     background-color: var(--theme-card-bg, $bg-card);
     border: var(--border-width, 1px) solid var(--input-border-color);
-    border-radius: $radius-md;
+    border-radius: $radius-lg;
     padding: calc(12px * var(--spacing-scale, 1)) calc(10px * var(--spacing-scale, 1)) calc(8px * var(--spacing-scale, 1));
     position: relative;
-    box-shadow: 0 8px 28px rgba(0, 0, 0, 0.08);
+    box-shadow: 0 10px 28px rgba(var(--text-primary-rgb), 0.05);
     transition: border-color $transition-fast, box-shadow $transition-fast;
 
     &:focus-within {
         border-color: var(--input-border-focus-color);
-        box-shadow: 0 10px 32px rgba(0, 0, 0, 0.11);
+        box-shadow: 0 0 0 3px rgba(var(--accent-primary-rgb), 0.16);
     }
 
     &:hover:not(:focus-within) {
@@ -1161,7 +1161,7 @@ function openAttachmentPreview(attachment: Attachment) {
 
     .dark & {
         background-color: var(--theme-content-bg, $bg-main-surface);
-        box-shadow: 0 8px 28px rgba(0, 0, 0, 0.32);
+        box-shadow: 0 12px 32px rgba(var(--bg-primary-rgb), 0.55);
     }
 }
 

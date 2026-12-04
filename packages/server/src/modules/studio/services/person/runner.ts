@@ -8,7 +8,7 @@ import { personExecutionSessionId } from '../../contracts/person-session'
 import type { PersonExecution, PersonInteraction } from '../../contracts/person'
 import type { ContentBlock } from '../../contracts/runs/session'
 import { personDb, personTransaction, personSettings, getPersonExecution, getPersonTask, setPersonExecution, personEvent,
-  addPersonInteraction, answerPersonInteraction, promotePersonFollowups } from '../../repositories/person-store'
+  addPersonInteraction, answerPersonInteraction, promotePersonFollowups, enqueuePersonExecution } from '../../repositories/person-store'
 import { personUser, validatePersonSelection } from './catalog'
 import { isPluginAgentId } from '../agents/registry'
 import { runPersonModel } from './model'
@@ -29,6 +29,8 @@ import { dispatchPersonInsertion } from './task-queue'
 import { advanceAutomaticAcceptances } from './automatic-acceptance'
 import { advancePersonRedirects, assertPersonRedirectConversation } from './task-redirection'
 import { recoverStageConfirmations, tickStageConfirmations, stopStageConfirmations } from './stage-confirmation'
+import { unresolvedTaskDependencies, getExecutionDiagnostics, getExecutionCostUsd } from './runtime-status'
+import { runProjectQualityGate } from './quality-gate'
 
 const active = new Map<string, { run: PersonExecution; abort: AbortController }>()
 const busyTasks = new Set<string>()
@@ -186,20 +188,52 @@ async function execute(run: PersonExecution, abort: AbortController) {
       if (result.output) personDb().prepare('UPDATE person_executions SET output=? WHERE id=? AND generation=?').run(result.output,run.id,run.generation)
       throw new Error(result.error || 'Execution failed')
     }
-    const output = (result.output || '').slice(0,2_000_000)
-    personTransaction(() => {
-      setPersonExecution(current(run), 'finished', { output })
-      if (statusStarted) { noteAgentRunEnded(agentSelection); statusStarted = false }
-      // 任务的更新执行已完成: 更早的未完成执行(如重启时被中断的那个)不再回调, 避免经理多报一段"中断无输出"
-      personDb().prepare("UPDATE person_deliveries SET state='cancelled',error='superseded by a newer execution',updated_at=? WHERE state IN ('waiting','pending') AND execution_id IN (SELECT id FROM person_executions WHERE task_id=? AND id<>?)").run(Date.now(), task.id, run.id)
-      const scheduled = personDb().prepare("SELECT id FROM person_schedules WHERE task_id=? AND state IN ('active','paused')").get(task.id)
-      const pending = getPersonTask(userId, task.id).pending_count
-      const needsAcceptance = keepsAcceptanceOpen(task,run)
-      personDb().prepare("UPDATE session_tasks SET status=?,completion_evidence=?,completed_at=?,updated_at=?,revision=revision+1 WHERE id=?")
-        .run(scheduled || pending || needsAcceptance || (requirements.flow && !requirements.flow.completed) ? 'open' : 'completed', output.slice(0,2000), scheduled || pending || needsAcceptance || (requirements.flow && !requirements.flow.completed) ? null : Date.now(), Date.now(), task.id)
-      finishBotVerification(run)
-      if (run.occurrence_id) personDb().prepare('UPDATE person_occurrences SET state=? WHERE id=?').run(needsAcceptance?'awaiting_acceptance':'finished',run.occurrence_id)
-    })
+    let output = (result.output || '').slice(0,2_000_000)
+    let gateAutoRepaired = false
+    if (!requirements.verification_for) {
+      const gate = await runProjectQualityGate(workspace).catch(() => null)
+      if (gate?.configured) {
+        current(run)
+        personEvent(run, 'run.quality_gate', { passed: gate.passed, checks: gate.checks.map(c => ({ name: c.name, exit_code: c.exit_code, passed: c.passed })) })
+        if (!gate.passed) {
+          const priorGateFails = Number((personDb().prepare("SELECT COUNT(*) AS n FROM person_events e JOIN person_executions x ON x.id=e.execution_id WHERE x.task_id=? AND x.requirements_revision=? AND e.kind='run.quality_gate' AND json_extract(e.payload,'$.passed')=0").get(task.id, run.requirements_revision) as { n?: number } | undefined)?.n || 0)
+          if (priorGateFails <= gate.max_auto_retries) {
+            gateAutoRepaired = true
+            const failedSummary = gate.checks.filter(c => !c.passed).map(c => `- ${c.name} (${c.bin} ${c.args.join(' ')}, exit=${c.exit_code}):\n${c.output.slice(-1500)}`).join('\n\n')
+            const repairPrompt = `## L1 Mechanical Quality Gate Failed (auto-repair ${priorGateFails}/${gate.max_auto_retries})\nFix the failing checks below in the workspace and re-verify before reporting completion:\n\n${failedSummary}`
+            personTransaction(() => {
+              setPersonExecution(current(run), 'finished', { output: `${output}${gate.summary_markdown}`.slice(0, 2_000_000) })
+              if (statusStarted) { noteAgentRunEnded(agentSelection); statusStarted = false }
+              personDb().prepare("UPDATE person_deliveries SET state='cancelled',error='auto-repaired by L1 quality gate',updated_at=? WHERE execution_id=?").run(Date.now(), run.id)
+              enqueuePersonExecution(getPersonTask(userId, task.id), run.occurrence_id, [{ type: 'text', text: repairPrompt }], true, run.session_id)
+            })
+          } else {
+            output = `${output}${gate.summary_markdown}`.slice(0, 2_000_000)
+            throw new Error(`L1 quality gate failed after ${gate.max_auto_retries} auto-repair attempts`)
+          }
+        } else if (gate.summary_markdown) {
+          output = `${output}${gate.summary_markdown}`.slice(0, 2_000_000)
+        }
+      }
+    }
+    if (!gateAutoRepaired) {
+      personTransaction(() => {
+        setPersonExecution(current(run), 'finished', { output })
+        if (statusStarted) { noteAgentRunEnded(agentSelection); statusStarted = false }
+        // 任务的更新执行已完成: 更早的未完成执行(如重启时被中断的那个)不再回调, 避免经理多报一段"中断无输出"
+        personDb().prepare("UPDATE person_deliveries SET state='cancelled',error='superseded by a newer execution',updated_at=? WHERE state IN ('waiting','pending') AND execution_id IN (SELECT id FROM person_executions WHERE task_id=? AND id<>? AND created_at<? AND state IN ('interrupted','failed'))").run(Date.now(), task.id, run.id, run.created_at)
+        const scheduled = personDb().prepare("SELECT id FROM person_schedules WHERE task_id=? AND state IN ('active','paused')").get(task.id)
+        const pending = getPersonTask(userId, task.id).pending_count
+        const needsAcceptance = keepsAcceptanceOpen(task,run)
+        personDb().prepare("UPDATE session_tasks SET status=?,completion_evidence=?,completed_at=?,updated_at=?,revision=revision+1 WHERE id=?")
+          .run(scheduled || pending || needsAcceptance || (requirements.flow && !requirements.flow.completed) ? 'open' : 'completed', output.slice(0,2000), scheduled || pending || needsAcceptance || (requirements.flow && !requirements.flow.completed) ? null : Date.now(), Date.now(), task.id)
+        finishBotVerification(run)
+        if (run.occurrence_id) personDb().prepare('UPDATE person_occurrences SET state=? WHERE id=?').run(needsAcceptance?'awaiting_acceptance':'finished',run.occurrence_id)
+        if (requirements.quiet_on_success && !needsAcceptance && !requirements.flow && !pending) {
+          personDb().prepare("UPDATE person_deliveries SET state='handled',updated_at=? WHERE execution_id=? AND state='waiting'").run(Date.now(), run.id)
+        }
+      })
+    }
   } catch (error) {
     try {
       const actual = current(run)
@@ -219,6 +253,7 @@ async function execute(run: PersonExecution, abort: AbortController) {
       const acceptance = getPersonAcceptance(run.id)
       if (acceptance && !['passed','failed','blocked','interrupted'].includes(acceptance.state)) setPersonAcceptance(run,'blocked',reason)
       setPersonExecution(actual, 'failed', { error: reason })
+      if (run.occurrence_id) personDb().prepare("UPDATE person_occurrences SET state='failed' WHERE id=?").run(run.occurrence_id)
       if (statusStarted) { noteAgentRunEnded(agentSelection, reason); statusStarted = false }
     } catch { /* cancellation wins */ }
   } finally {
@@ -259,6 +294,40 @@ export async function tickPersonWork() {
       // A slow native acknowledgement must not block unrelated tasks or schedules.
       void acknowledgePersonStop(run).catch(error => logger.warn(error, 'Person stop acknowledgement failed; intent retained'))
     }
+    // Stall & Cost auto-guards for active running executions
+    const nowMs = Date.now()
+    for (const [execId, entry] of active.entries()) {
+      const liveRun = db.prepare('SELECT * FROM person_executions WHERE id=? AND state=?').get(execId, 'running') as unknown as PersonExecution | undefined
+      if (!liveRun) continue
+      const cfg = personSettings(liveRun.owner_user_id).settings
+      const stallLimitMin = Number(cfg.stallTimeoutMinutes || 0)
+      if (stallLimitMin > 0) {
+        const diag = getExecutionDiagnostics(liveRun.owner_user_id, liveRun.id, nowMs)
+        if (diag && diag.stall_seconds >= stallLimitMin * 60) {
+          const reason = `Auto-paused by stall guard (${diag.stall_seconds}s without new events; last=${diag.last_event_kind || 'start'})`
+          const fenced = db.prepare("UPDATE person_executions SET state='stopping',generation=generation+1,error=?,updated_at=? WHERE id=? AND generation=? AND state='running'")
+            .run(reason, nowMs, liveRun.id, liveRun.generation)
+          if (fenced.changes) {
+            personEvent(liveRun, 'run.stall_guard_triggered', { stall_seconds: diag.stall_seconds, limit_minutes: stallLimitMin, last_event_kind: diag.last_event_kind })
+            entry.abort.abort(new Error(reason))
+            continue
+          }
+        }
+      }
+      const maxCost = Number(cfg.maxTaskCostUsd || 0)
+      if (maxCost > 0) {
+        const spent = getExecutionCostUsd(liveRun.session_id)
+        if (spent >= maxCost) {
+          const reason = `Auto-paused by cost budget guard ($${spent.toFixed(4)} >= $${maxCost.toFixed(2)})`
+          const fenced = db.prepare("UPDATE person_executions SET state='stopping',generation=generation+1,error=?,updated_at=? WHERE id=? AND generation=? AND state='running'")
+            .run(reason, nowMs, liveRun.id, liveRun.generation)
+          if (fenced.changes) {
+            personEvent(liveRun, 'run.cost_guard_triggered', { spent_usd: spent, limit_usd: maxCost })
+            entry.abort.abort(new Error(reason))
+          }
+        }
+      }
+    }
     // Lost workers are visible as interrupted, never silently counted as running.
     const expired = db.prepare("SELECT * FROM person_executions WHERE state IN ('starting','running','waiting_person','waiting_user','waiting_approval') AND lease_until<?").all(Date.now()) as unknown as PersonExecution[]
     for (const run of expired) {
@@ -275,6 +344,10 @@ export async function tickPersonWork() {
     for (const next of queued) {
       if (active.size >= 12) break
       if (busyTasks.has(next.task_id)) continue
+      try {
+        const queuedTask = getPersonTask(next.owner_user_id, next.task_id)
+        if (unresolvedTaskDependencies(next.owner_user_id, queuedTask).length > 0) continue
+      } catch { continue }
       const count = Number((db.prepare("SELECT COUNT(*) AS n FROM person_executions WHERE owner_user_id=? AND state IN ('starting','running','waiting_person','waiting_user','waiting_approval','stopping')").get(next.owner_user_id) as { n: number }).n)
       if (count >= personSettings(next.owner_user_id).settings.maxConcurrentTasks) continue
       const claim = db.prepare("UPDATE person_executions SET state='starting',generation=generation+1,lease_until=?,updated_at=? WHERE id=? AND state='queued'").run(Date.now() + 90_000, Date.now(), next.id)

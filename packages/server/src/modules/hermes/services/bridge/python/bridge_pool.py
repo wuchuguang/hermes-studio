@@ -37,6 +37,7 @@ from bridge_runtime import (
     _profile_env,
     _profile_home,
     _refresh_approval_allowlist,
+    _register_config_hooks,
     _refresh_worker_profile_env,
     _resolve_model,
     _resolve_runtime,
@@ -2185,6 +2186,7 @@ class AgentPool:
 
     def _run_chat_inner(self, session: AgentSession, record: RunRecord, message: Any, storage_message: Any | None = None, instructions: str | None = None, conversation_history: list[dict[str, Any]] | None = None, profile: str | None = None, force_compress: bool = False, workspace: str | None = None, source: str | None = None, reasoning_effort: str | None = None) -> None:
         with _profile_env(profile):
+            _register_config_hooks()
             _refresh_approval_allowlist()
             _install_execute_code_approval_memory_patch()
             def stream_callback(delta: str) -> None:
@@ -2777,14 +2779,40 @@ class AgentPool:
             }
 
     def steer(self, session_id: str, text: str) -> dict[str, Any]:
+        cleaned = str(text or "").strip()
+        if not cleaned:
+            return {"status": "rejected", "accepted": False, "text": ""}
         with self._lock:
             session = self._sessions.get(session_id)
         if session is None:
             raise KeyError(f"unknown session: {session_id}")
-        if not hasattr(session.agent, "steer"):
-            raise RuntimeError("agent does not support steer")
-        accepted = bool(session.agent.steer(text))
-        return {"status": "queued" if accepted else "rejected", "accepted": accepted, "text": text}
+        with session.lock:
+            if not session.running:
+                return {"status": "not_running", "accepted": False, "text": cleaned}
+            agent = session.agent
+        accepted = False
+        mode = "steer"
+        redirect_fn = getattr(agent, "redirect", None)
+        if callable(redirect_fn):
+            try:
+                accepted = bool(redirect_fn(cleaned))
+                if accepted:
+                    mode = "redirect"
+            except Exception as exc:
+                logger.warning("Agent redirect failed for session %s; falling back to steer: %s", session_id, exc)
+                accepted = False
+        if not accepted:
+            steer_fn = getattr(agent, "steer", None)
+            if not callable(steer_fn):
+                raise RuntimeError("agent does not support steer")
+            accepted = bool(steer_fn(cleaned))
+            mode = "steer"
+        return {
+            "status": "appended" if accepted else "rejected",
+            "accepted": accepted,
+            "mode": mode,
+            "text": cleaned,
+        }
 
     def respond_approval(self, approval_id: str, choice: str) -> dict[str, Any]:
         cleaned = str(choice or "deny").strip().lower()

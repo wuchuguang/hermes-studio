@@ -17,6 +17,7 @@ export interface UserRecord {
   updated_at: number
   last_login_at: number | null
   avatar: string
+  token_epoch?: number
 }
 
 export interface UserProfileRecord {
@@ -163,13 +164,28 @@ export function touchUserLogin(userId: UserId, at = Date.now()): void {
   db.prepare(`UPDATE ${USERS_TABLE} SET last_login_at = ?, updated_at = ? WHERE id = ?`).run(at, at, id)
 }
 
+export function bumpUserTokenEpoch(userId: UserId): number | null {
+  const db = getDb()
+  if (!db) return null
+  const id = normalizeUserId(userId)
+  if (!id) return null
+  const now = Date.now()
+  const result = db.prepare(
+    `UPDATE ${USERS_TABLE} SET token_epoch = COALESCE(token_epoch, 0) + 1, updated_at = ? WHERE id = ?`,
+  ).run(now, id)
+  if (result.changes < 1) return null
+  const row = db.prepare(`SELECT token_epoch FROM ${USERS_TABLE} WHERE id = ?`).get(id) as { token_epoch?: number } | undefined
+  return Number(row?.token_epoch ?? 0)
+}
+
 export function updateUserPassword(userId: UserId, password: string): boolean {
   const db = getDb()
   if (!db) return false
   const id = normalizeUserId(userId)
   if (!id) return false
-  const result = db.prepare(`UPDATE ${USERS_TABLE} SET password_hash = ?, updated_at = ? WHERE id = ?`)
-    .run(hashPassword(password), Date.now(), id)
+  const result = db.prepare(
+    `UPDATE ${USERS_TABLE} SET password_hash = ?, token_epoch = COALESCE(token_epoch, 0) + 1, updated_at = ? WHERE id = ?`,
+  ).run(hashPassword(password), Date.now(), id)
   return result.changes > 0
 }
 
@@ -247,12 +263,13 @@ export function updateUser(input: {
   const nextStatus = input.status ?? current.status
   const nextPasswordHash = input.password ? hashPassword(input.password) : current.password_hash
   const now = Date.now()
+  const epochBump = input.password || (nextStatus === 'disabled' && current.status !== 'disabled') ? 1 : 0
 
   db.prepare(
     `UPDATE ${USERS_TABLE}
-     SET username = ?, password_hash = ?, role = ?, status = ?, updated_at = ?
+     SET username = ?, password_hash = ?, role = ?, status = ?, token_epoch = COALESCE(token_epoch, 0) + ?, updated_at = ?
      WHERE id = ?`
-  ).run(nextUsername, nextPasswordHash, nextRole, nextStatus, now, id)
+  ).run(nextUsername, nextPasswordHash, nextRole, nextStatus, epochBump, now, id)
 
   if (input.profiles) replaceUserProfiles(id, input.profiles, input.defaultProfile)
   else if (nextRole !== current.role || nextStatus !== current.status) userAccessChanged(id)

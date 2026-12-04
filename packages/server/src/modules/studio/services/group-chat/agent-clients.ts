@@ -10,6 +10,8 @@ import { groupRunUsageMessage } from './run-usage'
 import { completeRunUsage } from '../../repositories/run-usage-store'
 import { recordBridgeModelUsage } from '../usage/bridge-model-usage'
 import { groupRunUser } from './run-user'
+import { deskPrompt, memoryProject, noteAssignment, noteOutcome } from '../shared-memory/desk'
+import { stampDispatchSkills } from '../shared-memory/skill-source'
 import { runMcpCredentials } from '../auth/run-mcp-credentials'
 import type { AuthenticatedUser } from '../../public/auth'
 import { withProviderAccount, withoutProviderAccount } from '../../public/provider-account'
@@ -1069,6 +1071,25 @@ export class AgentClient implements GroupAgentExecutor {
         return messages
     }
 
+    private roomDesk(roomId: string, taskId: string, content: string) {
+        return {
+            owner: { kind: 'room' as const, id: roomId },
+            project: memoryProject(String(this.storage?.getRoom?.(roomId)?.workspace || '')),
+            taskId,
+            profile: this.profile,
+            content,
+        }
+    }
+
+    private async groupRunInstructions(roomId: string, msg?: MentionMessage): Promise<string> {
+        const base = this.groupSystemPrompt(roomId, msg)
+        const memory = await deskPrompt(
+            { kind: 'room', id: roomId },
+            memoryProject(String(this.storage?.getRoom?.(roomId)?.workspace || '')),
+        )
+        return [base, memory].filter(Boolean).join('\n\n')
+    }
+
     private groupSystemPrompt(roomId: string, msg?: MentionMessage): string {
         const room = this.storage?.getRoom?.(roomId)
         const rawMembers = this.storage?.getRoomMembers?.(roomId)
@@ -1196,7 +1217,11 @@ export class AgentClient implements GroupAgentExecutor {
             streamEnded = true
             this.emitMessageStreamEnd(roomId, runMessageId, sessionId)
         }
+        const deskTaskId = String(msg.messageId || responseRunId)
+        let deskStartedAt = 0
         try {
+            deskStartedAt = Date.now()
+            await noteAssignment(this.roomDesk(roomId, deskTaskId, msg.content))
             this.startTyping(roomId)
             reportStatus('replying')
             this.emitMessageStreamStart(roomId, runMessageId, sessionId, responseRunId)
@@ -1225,7 +1250,7 @@ export class AgentClient implements GroupAgentExecutor {
                                 ? 'opencode'
                                 : 'codex'
             const usesGlobalCodingAgent = this.agentMode === 'global' && codingAgentId !== 'ekko-agent'
-            const groupSystemPrompt = this.groupSystemPrompt(roomId, msg)
+            const groupSystemPrompt = await this.groupRunInstructions(roomId, msg)
             const result = await this.chatRunService.runAndWait({
                 input: this.groupRuntimeInput(msg, runtimeContext),
                 session_id: sessionId,
@@ -1251,27 +1276,9 @@ export class AgentClient implements GroupAgentExecutor {
                 ...(codingAgentId === 'ekko-agent'
                     ? {
                         memory_messages: this.groupMemoryMessages(roomId, msg, runtimeContext),
-                        memory_write_policy: 'automatic' as const,
-                        memory_origin: {
-                            host: 'hermes-studio',
-                            namespace: 'group-chat',
-                            contextId: roomId,
-                        },
-                        memory_recall_scopes: [
-                            { type: 'profile' },
-                            { type: 'context', namespace: 'studio.group-chat', id: roomId },
-                            { type: 'session', id: sessionId },
-                        ],
-                        memory_write_scopes: [
-                            { type: 'profile' },
-                            { type: 'context', namespace: 'studio.group-chat', id: roomId },
-                            { type: 'session', id: sessionId },
-                        ],
-                        memory_default_write_scope: {
-                            type: 'context',
-                            namespace: 'studio.group-chat',
-                            id: roomId,
-                        },
+                        memory_write_policy: 'explicit-only' as const,
+                        memory_recall_scopes: [],
+                        memory_write_scopes: [],
                     }
                     : {}),
             }, {
@@ -1360,6 +1367,7 @@ export class AgentClient implements GroupAgentExecutor {
             if (!toolResultsPersisted) throw new Error('One or more Tool results could not be persisted after bounded retries')
             if (!result.ok) throw new Error(result.error || 'Run failed')
             const finalContent = String(result.output || currentContent || '').trim()
+            if (finalContent) await noteOutcome(this.roomDesk(roomId, deskTaskId, finalContent))
             if (!sawReasoningDelta) reasoningContent = String(result.reasoning || reasoningContent || '')
             if (finalContent) {
                 if (!currentContent) this.emitMessageStreamDelta(roomId, runMessageId, finalContent, sessionId)
@@ -1391,6 +1399,7 @@ export class AgentClient implements GroupAgentExecutor {
             endStream()
             reportStatus('ready')
         } finally {
+            if (deskStartedAt) await stampDispatchSkills({ profile: this.profile, startedAt: deskStartedAt, owner: { kind: 'room', id: roomId }, taskId: deskTaskId, project: memoryProject(String(this.storage?.getRoom?.(roomId)?.workspace || '')), reason: msg.content })
             await toolEventWrites
             try { endStream() } catch { /* stale room session */ }
             if (this.roomSessionIsCurrent(roomId, sessionId)) {
@@ -1447,13 +1456,17 @@ export class AgentClient implements GroupAgentExecutor {
         let planFailed = false
         let staleStartedRunStopped = false
         let stopStaleStartedRun: ((reason?: string) => Promise<void>) | null = null
+        const deskTaskId = String(msg.messageId || runMessageId)
+        let deskStartedAt = 0
         try {
             // Notify room that agent is typing
             this.startTyping(roomId)
 
             const conversationHistory = this.groupConversationHistory(runtimeContext)
             const mcpCapabilities = await hermesStudioMcpCapabilities(this.profile)
-            let instructions = [this.groupSystemPrompt(roomId, msg), studioMcpUsageGuidelines(mcpCapabilities)].filter(Boolean).join('\n\n')
+            deskStartedAt = Date.now()
+            await noteAssignment(this.roomDesk(roomId, deskTaskId, msg.content))
+            let instructions = [await this.groupRunInstructions(roomId, msg), studioMcpUsageGuidelines(mcpCapabilities)].filter(Boolean).join('\n\n')
             const bridge = createGroupPrimaryAgentBridge()
             const sessionId = groupRuntimeSessionId(roomId, this.profile, this.name)
             this.activeSessions.set(roomId, sessionId)
@@ -1657,6 +1670,7 @@ export class AgentClient implements GroupAgentExecutor {
                 return
             }
             logger.debug(`[AgentClients] ${this.name}: bridge response completed, content length=${totalContent.length}`)
+            if (totalContent) await noteOutcome(this.roomDesk(roomId, deskTaskId, totalContent))
             if (currentContent) {
                 if (!this.replySessionIsCurrent(roomId, sessionId, replyInterruptVersion)) {
                     await stopStaleStartedRun?.()
@@ -1714,6 +1728,7 @@ export class AgentClient implements GroupAgentExecutor {
                 onStatus?.('ready', { runId: runMessageId })
             }
         } finally {
+            if (deskStartedAt) await stampDispatchSkills({ profile: this.profile, startedAt: deskStartedAt, owner: { kind: 'room', id: roomId }, taskId: deskTaskId, project: memoryProject(String(this.storage?.getRoom?.(roomId)?.workspace || '')), reason: msg.content })
             if (activeSessionId && mcpContextId) runMcpCredentials.revoke(activeSessionId, mcpContextId)
             if (bridgeRunId && activeSessionId && this.roomSessionIsCurrent(roomId, activeSessionId)) {
                 try {

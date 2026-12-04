@@ -68,6 +68,7 @@ sessionRoutes.get('/api/studio/sessions/:id/share-workspaces', shares.workspaces
 sessionRoutes.post('/api/studio/sessions/:id/model', ctrl.setModel)
 sessionRoutes.post('/api/studio/sessions/:id/reasoning-effort', ctrl.setReasoningEffort)
 sessionRoutes.get('/api/studio/workspace/folders', ctrl.listWorkspaceFolders)
+sessionRoutes.get('/api/studio/workspace/autocomplete', directories.autocomplete)
 sessionRoutes.get('/api/studio/workspace/directories', directories.list)
 sessionRoutes.post('/api/studio/workspace/directories', directories.record)
 sessionRoutes.patch('/api/studio/workspace/directories', directories.setFavorite)

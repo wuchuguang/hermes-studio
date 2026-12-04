@@ -72,6 +72,11 @@ export interface AppConfig {
   // provider/model IDs. Hermes CLI config remains the upstream source of truth.
   modelVisibility?: Record<string, ModelVisibilityRule>
 
+  // Web UI-only disabled provider IDs. Disabled providers remain visible in
+  // the Models management page (so users can re-enable them) and are hidden
+  // from all model selection pickers.
+  disabledProviders?: string[]
+
   // Web UI-only provider display labels, isolated by Hermes profile and stable
   // provider id. Editing a label never renames a config-backed provider.
   providerLabels?: Record<string, Record<string, string>>

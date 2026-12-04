@@ -39,7 +39,7 @@ export const useModelsStore = defineStore('models', () => {
     if (!options.background) loading.value = true
     try {
       const profile = getModelsPageProfile() || useProfilesStore().activeProfileName || 'default'
-      const res = await systemApi.fetchAvailableModelsForProfile(profile)
+      const res = await systemApi.fetchAvailableModelsForProfile(profile, undefined, { includeDisabled: true })
       if (profile !== (getModelsPageProfile() || useProfilesStore().activeProfileName || 'default')) return
       // MoA is a virtual Hermes runtime provider used by chat model pickers,
       // not a credential-backed provider that belongs in model settings or
@@ -144,6 +144,16 @@ export const useModelsStore = defineStore('models', () => {
     return result
   }
 
+  async function setProviderEnabled(providerId: string, enabled: boolean) {
+    const res = await systemApi.updateProviderEnabled({ provider: providerId, enabled })
+    providers.value = providers.value.map(group => (
+      group.provider === providerId ? { ...group, enabled } : group
+    ))
+    await fetchProviders({ background: true })
+    await useAppStore().reloadModels({ preserveSelection: true })
+    return res
+  }
+
   return {
     providers,
     allProviders,
@@ -159,6 +169,7 @@ export const useModelsStore = defineStore('models', () => {
     refreshModelCache,
     setDefaultModel,
     setDefaultProvider,
+    setProviderEnabled,
     addProvider,
     removeProvider,
     fetchProviderEditor,

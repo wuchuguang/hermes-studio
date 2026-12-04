@@ -33,6 +33,7 @@ import PersonAgentSettings from '@/components/hermes/person/PersonAgentSettings.
 import PersonAgentSelector from '@/components/hermes/person/PersonAgentSelector.vue'
 import PersonGeneralSettings from '@/components/hermes/person/PersonGeneralSettings.vue'
 import PersonTaskActivity from '@/components/hermes/person/PersonTaskActivity.vue'
+import PersonModelCapabilitiesModal, { type CapabilityImplementRequest } from '@/components/hermes/person/PersonModelCapabilitiesModal.vue'
 import { onPersonUpdated } from '@/api/studio/chat'
 import ModelCascader from '@/components/hermes/models/ModelCascader.vue'
 import ModelProtocolModal from '@/components/hermes/models/ModelProtocolModal.vue'
@@ -73,6 +74,7 @@ provide('hermesWorkspaceFilePreview', computed(() => !!selectedSessionId.value))
 const conversations = ref<SessionSummary[]>([])
 const nextOffset = ref<number | null>(null)
 const showCreate = ref(false)
+const showModelCapabilities = ref(false)
 const conversationName = ref('')
 const creating = ref(false)
 const showNewConversation = ref(false)
@@ -83,8 +85,8 @@ const personLayout = ref<HTMLElement>()
 let personDeployment: AgentDeploymentController | null = null
 const newConversationDefaults = ref<PersonSnapshot | null>(null)
 const newConversationModel = ref<PersonModel | null>(null)
-const newConversationEffort = ref('')
-const newConversationAgentId = ref<string | null>(null)
+const newConversationEffort = ref<string | null>(null)
+const newConversationAgentId = ref<string | null | undefined>(undefined)
 const newConversationWorkspace = ref<string | null>(null)
 const duplicateBotName = ref(false)
 const createdConversation = ref<SessionSummary | null>(null)
@@ -130,8 +132,8 @@ const sidebarSessions = computed(() => [...conversations.value]
   .map(mapHermesSession))
 function resetConversationDraft() {
   newConversationBot.value = DEFAULT_PERSON_BOT_TYPE; newConversationName.value = selectedBotName.value
-  newConversationModel.value = null; newConversationEffort.value = ''
-  newConversationAgentId.value = null
+  newConversationModel.value = null; newConversationEffort.value = null
+  newConversationAgentId.value = undefined
   newConversationWorkspace.value = null; duplicateBotName.value = false
   newConversationDefaults.value = null; createdConversation.value = null
 }
@@ -271,8 +273,9 @@ async function createDraftConversation(text?: string, attachments?: Attachment[]
   try {
     const created = createdConversation.value ?? await personRequest<SessionSummary>('/conversations', {
       title: newConversationName.value.trim(), bot_type: newConversationBot.value,
-      ...(newConversationModel.value ? { model: newConversationModel.value } : {}), reasoning_effort: newConversationEffort.value,
-      ...(newConversationAgentId.value ? { default_agent_id: newConversationAgentId.value } : {}),
+      ...(newConversationModel.value ? { model: newConversationModel.value } : {}),
+      ...(newConversationEffort.value !== null ? { reasoning_effort: newConversationEffort.value } : {}),
+      ...(newConversationAgentId.value !== undefined ? { default_agent_id: newConversationAgentId.value } : {}),
       ...(newConversationWorkspace.value?.trim() ? { workspace: newConversationWorkspace.value.trim() } : {}), expected_revision: draftDefaults.value?.revision,
     }, 'POST', lifetime.signal)
     createdConversation.value = created
@@ -457,6 +460,19 @@ async function sendMessage(text: string, attachments?: Attachment[]) {
   await chatStore.sendMessage(text, attachments)
   return true
 }
+async function requestImplementCapability(req: CapabilityImplementRequest) {
+  const action = req.reimplement ? '重新实现并优化' : '实现'
+  const existingNote = req.existing
+    ? `\n当前已有实现（source=${req.existing.source}，skill=${req.existing.skill || '无'}，checkers=${req.existing.checkers.join(',') || '无'}，规则：${req.existing.self_rule || '无'}），请在此基础上重新设计与改进。`
+    : ''
+  const prompt = [
+    `请帮我${action}模型能力补齐项 \`${req.capability}\`（触发自模型 \`${req.model}\`），要求实现为**全局共享能力**，使所有缺少 \`${req.capability}\` 的模型（包括主助理自身与 pi_dispatch 子模型）都能直接使用：`,
+    '1. 设计并补齐该能力的契约字段、任务书注入模板、主助理自检规则、对应 Skill（可复用或新建）以及必要的机器检查器。',
+    '2. 通过 `model_capability_scaffold_save` 持久化到共享能力表（如涉及新检查器，同步在 `hermes-model-capabilities/checkers.py` 与 `scaffolds.py` 实现并补单测）。',
+    '3. 运行相关单元测试验证通过后汇报结果。',
+  ].join('\n') + existingNote
+  await sendMessage(prompt)
+}
 function configureAgents() {
   showAgentSetup.value = false
   openPanel('agents')
@@ -472,17 +488,25 @@ function displayModel(model: string, provider: string) {
   return pickerGroups.value.find(group => group.provider === provider)?.model_meta?.[model]?.alias || model
 }
 const modelLabel = computed(() => currentModel.value ? displayModel(currentModel.value.model, pickerProvider.value) : t('models.selectModel'))
-const reasoningEffort = computed(() => isNewConversation.value ? newConversationEffort.value : optimisticEffort.value ?? data.value?.settings.reasoningEffort ?? '')
+const panelSnapshot = computed(() => (isNewConversation.value ? draftDefaults.value ?? data.value : data.value))
+const reasoningEffort = computed(() => isNewConversation.value
+  ? (newConversationEffort.value ?? draftDefaults.value?.settings.reasoningEffort ?? '')
+  : optimisticEffort.value ?? data.value?.settings.reasoningEffort ?? '')
 const availableAgents = computed(() => (isNewConversation.value ? draftDefaults.value : data.value)?.settings.agents ?? [])
 const currentAgentId = computed<string | null>(() => {
   const raw = isNewConversation.value
-    ? newConversationAgentId.value
+    ? (newConversationAgentId.value !== undefined ? newConversationAgentId.value : draftDefaults.value?.settings.defaultAgentId ?? null)
     : optimisticAgentId.value !== undefined
       ? optimisticAgentId.value
       : data.value?.settings.defaultAgentId ?? null
   return raw && availableAgents.value.some(agent => agent.id === raw) ? raw : null
 })
-function openPanel(name: string) { requestedFlow.value=null; tab.value = name; showPanel.value = true; void refresh() }
+function openPanel(name: string) {
+  requestedFlow.value = null
+  tab.value = (isNewConversation.value || !panelSnapshot.value?.session) && ['tasks', 'flows'].includes(name) ? 'general' : name
+  showPanel.value = true
+  void refresh()
+}
 async function openActivityFlow(flow: PersonFlow) {
   openPanel('flows')
   const request = ++flowFocusSequence
@@ -549,6 +573,18 @@ function openFlowConversation(sessionId: string) {
   return router.push({ name:'hermes.person',query:{ session:sessionId } })
 }
 function openFlowTask(taskId: string) { showPanel.value = false; selectTask(taskId) }
+async function openScheduleFlow(flowId: string) {
+  const existing = flowSnapshot.value?.flows.find(f => f.id === flowId)
+  if (existing) { showPanel.value = false; conversationFlow.value = existing; return }
+  openPanel('flows')
+  const request = ++flowFocusSequence
+  try {
+    const result = await personRequest<{ flows: PersonFlow[] }>('/flows/query', { flow_id: flowId }, 'POST', lifetime.signal)
+    if (!disposed && result.flows[0]) {
+      requestedFlow.value = { flow: result.flows[0], request }
+    }
+  } catch (e) { if (!disposed) error.value = String(e) }
+}
 async function act(work: () => Promise<unknown>) {
   if (pending.value) return false
   pending.value = true; error.value = ''
@@ -611,10 +647,13 @@ function saveSettings(patch: Record<string, unknown>) {
   settingsChain = settingsChain.then(async () => {
     if (disposed) return
     revision = (sessionId ? data.value : draftDefaults.value)?.revision ?? revision
-    const result = await personRequest<Pick<PersonSnapshot, 'settings' | 'revision' | 'inherits_global_model' | 'reasoning_efforts' | 'compression' | 'contextTokens'>>('/settings', { ...patch, session_id: sessionId, expected_revision: revision }, 'PUT', lifetime.signal)
+    const result = await personRequest<Pick<PersonSnapshot, 'settings' | 'revision' | 'inherits_global_model' | 'reasoning_efforts' | 'default_reasoning_efforts' | 'default_effective_model' | 'compression' | 'contextTokens'>>('/settings', { ...patch, session_id: sessionId, expected_revision: revision }, 'PUT', lifetime.signal)
     saved = true
     if (!disposed && !sessionId) {
       newConversationDefaults.value = { ...snapshot, ...result }
+      newConversationModel.value = null
+      newConversationEffort.value = null
+      newConversationAgentId.value = undefined
       await refresh()
     } else if (!disposed && data.value && data.value.session?.id === sessionId && selectedSessionId.value === sessionId) {
       snapshotSequence++
@@ -649,17 +688,29 @@ function applyModel(selection: { provider: string; model: string; apiMode?: Prov
   const model = { profile: group.profile, provider: group.provider, model: selection.model, apiMode: selection.apiMode }
   if (isNewConversation.value) {
     newConversationModel.value = model
-    if (!draftReasoningEfforts.value.includes(newConversationEffort.value)) newConversationEffort.value = ''
+    const nextEffort = draftReasoningEfforts.value.includes(reasoningEffort.value) ? reasoningEffort.value : ''
+    newConversationEffort.value = nextEffort
+    void saveSettings({ default_model: model, default_reasoning_effort: nextEffort })
   } else void saveSettings({ model })
   showModelPicker.value = false
 }
 function selectEffort(value: string) {
-  if (isNewConversation.value) newConversationEffort.value = value
-  else { optimisticEffort.value = value; void saveSettings({ reasoning_effort: value }) }
+  if (isNewConversation.value) {
+    newConversationEffort.value = value
+    void saveSettings({ default_reasoning_effort: value })
+  } else {
+    optimisticEffort.value = value
+    void saveSettings({ reasoning_effort: value })
+  }
 }
 function selectDefaultAgent(agentId: string | null) {
-  if (isNewConversation.value) newConversationAgentId.value = agentId
-  else { optimisticAgentId.value = agentId; void saveSettings({ default_agent_id: agentId }) }
+  if (isNewConversation.value) {
+    newConversationAgentId.value = agentId
+    void saveSettings({ default_bot_agent_id: agentId })
+  } else {
+    optimisticAgentId.value = agentId
+    void saveSettings({ default_agent_id: agentId })
+  }
 }
 function memoryForget(memory: PersonMemory) { return act(() => personRequest('/memory', { id: memory.id, expected_revision: memory.revision, forget: true })) }
 function scheduleAction(schedule: PersonSchedule, action: string) { return act(() => personRequest('/schedules/apply', { schedule_id: schedule.id, action, expected_revision: schedule.revision, idempotency_key: clientUuid() })) }
@@ -743,7 +794,27 @@ onBeforeUnmount(() => { stopPersonUpdates(); disposed = true; personDeployment?.
           <HeaderSidebarToggle class="header-sidebar-toggle" :expanded="showSessions" @toggle="showSessions = !showSessions" />
           <span class="person-title">{{ isNewConversation ? t('person.newConversation') : conversations.find(session => session.id === selectedSessionId)?.title || data?.session?.title || t('person.title') }}</span>
         </div>
-        <div v-if="!isNewConversation" class="person-header-actions">
+        <div class="person-header-actions">
+          <NTooltip trigger="hover">
+            <template #trigger>
+              <NButton
+                quaternary
+                circle
+                size="small"
+                :aria-label="t('person.modelCapabilitiesTitle')"
+                :aria-expanded="showModelCapabilities"
+                @click="showModelCapabilities = true"
+              >
+                <svg width="16" height="16" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+                  <path d="M12 2 2 7l10 5 10-5-10-5Z" />
+                  <path d="m2 17 10 5 10-5" />
+                  <path d="m2 12 10 5 10-5" />
+                </svg>
+              </NButton>
+            </template>
+            {{ t('person.modelCapabilitiesTitle') }}
+          </NTooltip>
+          <template v-if="!isNewConversation">
           <NTooltip trigger="hover">
             <template #trigger><NButton quaternary circle size="small" :disabled="busy || pending || settingsWrites > 0" :aria-label="t('chat.workspace')" :aria-expanded="showWorkspace" @click="openWorkspace"><FolderIcon /></NButton></template>
             {{ data?.settings.workspace || t('chat.workspace') }}
@@ -760,6 +831,7 @@ onBeforeUnmount(() => { stopPersonUpdates(); disposed = true; personDeployment?.
             </template>
             {{ t('person.clearHistoryTasksConfirm') }}
           </NPopconfirm>
+          </template>
           <NTooltip trigger="hover">
             <template #trigger><NButton quaternary circle size="small" :aria-label="t('person.settings')" :aria-expanded="showPanel" @click="openPanel('general')"><PersonPanelIcon name="settings" :size="17" /></NButton></template>
             {{ t('person.settings') }}
@@ -854,30 +926,45 @@ onBeforeUnmount(() => { stopPersonUpdates(); disposed = true; personDeployment?.
         <NDrawerContent :title="t('person.settings')" closable :native-scrollbar="false" :body-content-style="{ padding: '0' }">
           <div class="person-workspace">
             <NAlert v-if="error && !['general', 'agents'].includes(tab)" class="workspace-error" type="error" closable @close="error = ''">{{ error }}</NAlert>
-            <NTabs v-model:value="tab" type="line" size="large" animated>
+            <NTabs v-if="panelSnapshot" v-model:value="tab" type="line" size="large" animated>
               <NTabPane name="general" display-directive="show:lazy" :tab-props="{ role: 'tab', 'aria-selected': tab === 'general' }">
                 <template #tab><span class="workspace-tab"><PersonPanelIcon name="settings" :size="17" />{{ t('person.generalSettings') }}</span></template>
-                <PersonGeneralSettings :settings="data.settings" :compression="data.compression" :context-tokens="data.contextTokens" :model-label="modelLabel" :save-error="error" :saving="settingsWrites > 0" :busy="busy || data.busy" :save="saveSettings" />
+                <PersonGeneralSettings
+                  :settings="panelSnapshot.settings"
+                  :default-model="panelSnapshot.settings.defaultModel ?? null"
+                  :default-effective-model="panelSnapshot.default_effective_model ?? null"
+                  :default-reasoning-effort="panelSnapshot.settings.defaultReasoningEffort ?? ''"
+                  :default-reasoning-efforts="panelSnapshot.default_reasoning_efforts ?? []"
+                  :default-new-bot-agent-id="panelSnapshot.settings.defaultNewBotAgentId ?? null"
+                  :agents="panelSnapshot.settings.agents"
+                  :compression="panelSnapshot.compression"
+                  :context-tokens="panelSnapshot.contextTokens"
+                  :model-label="modelLabel"
+                  :save-error="error"
+                  :saving="settingsWrites > 0"
+                  :busy="busy || panelSnapshot.busy"
+                  :save="saveSettings"
+                />
               </NTabPane>
               <NTabPane name="agents" display-directive="show:lazy" :tab-props="{ role: 'tab', 'aria-selected': tab === 'agents' }">
-                <template #tab><span class="workspace-tab"><PersonPanelIcon name="agents" :size="17" />{{ t('person.agentsTab') }}<span class="workspace-tab-count">{{ data.settings.agents.length }}</span></span></template>
-                <PersonAgentSettings :agents="data.settings.agents" :statuses="data.agent_statuses" :save-error="error" :saving="settingsWrites > 0" @save="saveSettings({ agents: JSON.parse(JSON.stringify($event)) })" />
+                <template #tab><span class="workspace-tab"><PersonPanelIcon name="agents" :size="17" />{{ t('person.agentsTab') }}<span class="workspace-tab-count">{{ panelSnapshot.settings.agents.length }}</span></span></template>
+                <PersonAgentSettings :agents="panelSnapshot.settings.agents" :statuses="panelSnapshot.agent_statuses" :save-error="error" :saving="settingsWrites > 0" @save="saveSettings({ agents: JSON.parse(JSON.stringify($event)) })" />
               </NTabPane>
-              <NTabPane name="tasks" display-directive="show:lazy" :tab-props="{ role: 'tab', 'aria-selected': tab === 'tasks' }">
+              <NTabPane v-if="!isNewConversation && panelSnapshot.session" name="tasks" display-directive="show:lazy" :tab-props="{ role: 'tab', 'aria-selected': tab === 'tasks' }">
                 <template #tab><span class="workspace-tab"><SessionTaskIcon :size="17" />{{ t('person.tasks') }}</span></template>
-                <SessionTasksPanel v-if="data.session" class="person-settings-tasks" :active="showPanel && tab === 'tasks'" person :person-session-id="data.session.id" @open-person-task="openTask" />
+                <SessionTasksPanel class="person-settings-tasks" :active="showPanel && tab === 'tasks'" person :person-session-id="panelSnapshot.session.id" @open-person-task="openTask" />
               </NTabPane>
-              <NTabPane name="flows" :tab-props="{ role: 'tab', 'aria-selected': tab === 'flows' }">
+              <NTabPane v-if="!isNewConversation && panelSnapshot.session" name="flows" :tab-props="{ role: 'tab', 'aria-selected': tab === 'flows' }">
                 <template #tab><span class="workspace-tab"><PersonPanelIcon name="flows" :size="17" />{{ t('person.flows') }}</span></template>
                 <PersonFlowsPanel ref="flowsPanelRef" :flows="flowSnapshot?.flows || []" :focus="flowFocus" :saving="pending" @action="flowAction" @open-result="openFlowResult" @open-task="openFlowTask" @open-conversation="openFlowConversation" />
               </NTabPane>
               <NTabPane name="schedules" :tab-props="{ role: 'tab', 'aria-selected': tab === 'schedules' }">
-                <template #tab><span class="workspace-tab"><PersonPanelIcon name="schedule" :size="17" />{{ t('person.schedules') }}<span class="workspace-tab-count">{{ data.schedules.length }}</span></span></template>
-                <PersonSchedulesPanel :session-id="data.session?.id || ''" :schedules="data.schedules" :tasks="data.tasks" :timezone="data.settings.timezone" :saving="pending" :save="saveSchedule" @action="scheduleAction" />
+                <template #tab><span class="workspace-tab"><PersonPanelIcon name="schedule" :size="17" />{{ t('person.schedules') }}<span class="workspace-tab-count">{{ panelSnapshot.schedules.length }}</span></span></template>
+                <PersonSchedulesPanel :session-id="panelSnapshot.session?.id || ''" :schedules="panelSnapshot.schedules" :tasks="panelSnapshot.tasks" :timezone="panelSnapshot.settings.timezone" :saving="pending" :save-error="error" :save="saveSchedule" @action="scheduleAction" @open-flow="openScheduleFlow" @open-task="openFlowTask" @open-conversation="openFlowConversation" />
               </NTabPane>
               <NTabPane name="memory" :tab-props="{ role: 'tab', 'aria-selected': tab === 'memory' }">
-                <template #tab><span class="workspace-tab"><PersonPanelIcon name="memory" :size="17" />{{ t('person.memory') }}<span class="workspace-tab-count">{{ data.memories.length }}</span></span></template>
-                <PersonMemoryPanel :memories="data.memories" :saving="pending" @forget="memoryForget" />
+                <template #tab><span class="workspace-tab"><PersonPanelIcon name="memory" :size="17" />{{ t('person.memory') }}<span class="workspace-tab-count">{{ panelSnapshot.memories.length }}</span></span></template>
+                <PersonMemoryPanel :memories="panelSnapshot.memories" :saving="pending" @forget="memoryForget" />
               </NTabPane>
             </NTabs>
           </div>
@@ -898,6 +985,7 @@ onBeforeUnmount(() => { stopPersonUpdates(); disposed = true; personDeployment?.
       {{ t('person.deleteConversationConfirm') }}
       <NAlert v-if="error" type="error">{{ error }}</NAlert>
     </NModal>
+    <PersonModelCapabilitiesModal v-model:show="showModelCapabilities" @request-implement="requestImplementCapability" />
   </div>
 </template>
 

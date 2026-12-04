@@ -247,6 +247,7 @@ export const useGroupChatStore = defineStore('groupChat', () => {
     const roomSummaryStates = ref<Map<string, RoomSummaryState>>(new Map())
     const roomSummaryReviews = ref<Map<string, RoomSummaryReview>>(new Map())
     const handoffChains = ref<Map<string, RoomAgentHandoffChain>>(new Map())
+    const budgetExceededNotice = ref<{ roomId: string; tokenBudgetUsed: number; tokenBudgetLimit: number; messageId: string; at: number } | null>(null)
     const executionQueue = ref<GroupExecutionQueueItem[]>([])
     const messageRoutingDecisions = ref<Map<string, GroupMessageRoutingDecision>>(new Map())
     const autoPlaySpeechEnabled = ref(false)
@@ -1304,6 +1305,24 @@ export const useGroupChatStore = defineStore('groupChat', () => {
             handoffChains.value = new Map(handoffChains.value)
         })
 
+        socket.on('room_budget_exceeded', (data: { roomId?: string; tokenBudgetUsed?: number; tokenBudgetLimit?: number; messageId?: string }) => {
+            if (!data?.roomId) return
+            const room = rooms.value.find(r => r.id === data.roomId)
+            if (room) {
+                if (typeof data.tokenBudgetUsed === 'number') room.tokenBudgetUsed = data.tokenBudgetUsed
+                if (typeof data.tokenBudgetLimit === 'number') room.tokenBudgetLimit = data.tokenBudgetLimit
+            }
+            if (data.roomId === currentRoomId.value) {
+                budgetExceededNotice.value = {
+                    roomId: data.roomId,
+                    tokenBudgetUsed: Number(data.tokenBudgetUsed || 0),
+                    tokenBudgetLimit: Number(data.tokenBudgetLimit || 0),
+                    messageId: String(data.messageId || ''),
+                    at: Date.now(),
+                }
+            }
+        })
+
         socket.on('approval.requested', (data: { roomId: string; agentName?: string; approval_id?: string; command?: string; description?: string; choices?: string[]; allow_permanent?: boolean; timeout_ms?: number; remaining_timeout_ms?: number; requested_at?: number }) => {
             upsertPendingApproval(data)
             pendingApprovals.value = new Map(pendingApprovals.value)
@@ -1345,11 +1364,35 @@ export const useGroupChatStore = defineStore('groupChat', () => {
             agentHandoffEnabled?: number
             agentHandoffMaxDepth?: number | null
             agentHandoffUnlimited?: number
+            jevSummaryReviewMode?: 'inherit' | 'off'
+            jevSummaryRevisionMode?: 'inherit' | 'on' | 'off'
+            jevRoutingMode?: 'inherit' | 'off' | 'suggest' | 'auto'
+            routingEngine?: 'auto' | 'jev' | 'llm'
+            routingProfile?: string
+            routingProvider?: string
+            routingModel?: string
+            routingApiMode?: string
+            routingIncludeSummary?: number | null
+            routingContextMessages?: number | null
+            tokenBudgetLimit?: number
+            tokenBudgetUsed?: number
             lastActiveAt?: number
         }) => {
             const room = rooms.value.find(r => r.id === data.roomId)
             if (!room) return
             if (typeof data.totalTokens === 'number') room.totalTokens = data.totalTokens
+            if (typeof data.tokenBudgetLimit === 'number') room.tokenBudgetLimit = data.tokenBudgetLimit
+            if (typeof data.tokenBudgetUsed === 'number') room.tokenBudgetUsed = data.tokenBudgetUsed
+            if (data.jevSummaryReviewMode !== undefined) room.jevSummaryReviewMode = data.jevSummaryReviewMode
+            if (data.jevSummaryRevisionMode !== undefined) room.jevSummaryRevisionMode = data.jevSummaryRevisionMode
+            if (data.jevRoutingMode !== undefined) room.jevRoutingMode = data.jevRoutingMode
+            if (data.routingEngine !== undefined) room.routingEngine = data.routingEngine
+            if (data.routingProfile !== undefined) room.routingProfile = data.routingProfile
+            if (data.routingProvider !== undefined) room.routingProvider = data.routingProvider
+            if (data.routingModel !== undefined) room.routingModel = data.routingModel
+            if (data.routingApiMode !== undefined) room.routingApiMode = data.routingApiMode
+            if (data.routingIncludeSummary !== undefined) room.routingIncludeSummary = data.routingIncludeSummary
+            if (data.routingContextMessages !== undefined) room.routingContextMessages = data.routingContextMessages
             if (typeof data.lastActiveAt === 'number') {
                 room.lastActiveAt = data.lastActiveAt
                 sortRoomsByActivity()
@@ -2088,6 +2131,7 @@ export const useGroupChatStore = defineStore('groupChat', () => {
         applyRoomSummaryState,
         applyRoomSummaryReview,
         handoffChains,
+        budgetExceededNotice,
         executionQueue,
         messageDeletionRevisions,
         deleteMessages,

@@ -7,6 +7,8 @@ import { codingAgentId } from './types'
 import { studioMcpCapabilities, type StudioMcpCapabilities } from '../../public/runs/mcp-capabilities'
 import { clarificationTurnInstruction } from '../clarification-runs'
 import { withTaskPlanTurnContext } from '../task-plan-runs'
+import { latestTaskPlan } from '../../repositories/task-plan-store'
+import { getSessionTasks } from '../../repositories/session-task-store'
 import type { Server, Socket } from 'socket.io'
 import { chatCodingAgentRunManager as codingAgentRunManager } from '../../public/chat-agent-runtime'
 import {
@@ -200,7 +202,10 @@ async function handleCodingAgentRunImpl(
         : (includeBaseSystemPrompt ? getSystemPrompt(undefined, { source: data.session_source || data.source, mcpCapabilities }) : ''),
       String(data.instructions || '').trim() === groupSystemPrompt ? '' : String(data.instructions || '').trim(),
     ].filter(Boolean).join('\n')
-    const plannedInput = withTaskPlanTurnContext(codingInput.text, taskPlanContext, !['group_chat', 'workflow', 'global_agent'].includes(data.session_source || data.source || '')) as string
+    const isScopedSession = !['group_chat', 'workflow', 'global_agent'].includes(data.session_source || data.source || '')
+    const previousPlan = isScopedSession ? latestTaskPlan(sessionId) : undefined
+    const openSessionTasks = isScopedSession ? getSessionTasks(sessionId) : undefined
+    const plannedInput = withTaskPlanTurnContext(codingInput.text, taskPlanContext, isScopedSession, previousPlan, openSessionTasks) as string
     const runtimeInput = interactionContext
       ? `${plannedInput}\n\n${clarificationTurnInstruction(interactionContext)}`
       : plannedInput

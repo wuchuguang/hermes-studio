@@ -1,5 +1,5 @@
 import { io } from 'socket.io-client'
-import { getApiKey, getBaseUrlValue } from '@/api/client'
+import { getBaseUrlValue, socketAuth } from '@/api/client'
 import { socketEndpoint } from '@/utils/deployment-url'
 
 export type PersonPresenceState = 'idle' | 'thinking' | 'searching' | 'done' | 'error' | 'sleeping'
@@ -8,7 +8,7 @@ export interface PersonPresenceSnapshot { state: PersonPresenceState; background
 export function connectPersonPresence() {
   const endpoint = socketEndpoint(getBaseUrlValue(), '/person-presence')
   return io(endpoint.url, {
-    path: endpoint.path, auth: { token: getApiKey() },
+    path: endpoint.path, auth: socketAuth(),
     transports: ['websocket', 'polling'], reconnection: true,
     reconnectionDelay: 1000, reconnectionDelayMax: 30000,
   })

@@ -29,6 +29,7 @@ export interface PersonChatAgentOptions extends Pick<PersonModelCall, 'selection
   acceptanceReturnId?: string
   stage?: import('../contracts/person-stage').PersonStageContext
   workspace: string
+  skillDirectory?: string
   memory?: { service: MemoryService; identity: MemoryRuntimeIdentity }
   loadHistory?: (query: string) => AgentMessage[]
   captureMemoryRequest?: () => PersonTaskOrigin['memoryRequest']

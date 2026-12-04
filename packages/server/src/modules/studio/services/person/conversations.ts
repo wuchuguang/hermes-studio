@@ -50,11 +50,17 @@ export async function createPersonConversation(userId: number, title: unknown, i
     if (typeof input.reasoning_effort !== 'string' || (input.reasoning_effort !== '' && !PERSON_REASONING_EFFORTS.includes(input.reasoning_effort as any))) throw personError('Invalid reasoning effort')
     initial.reasoningEffort = input.reasoning_effort
   }
-  let defaultAgentId: string | null = null
-  if (input.default_agent_id !== undefined && input.default_agent_id !== null && input.default_agent_id !== '') {
-    const agentId = personText(input.default_agent_id, 'default_agent_id', 100)
-    if (!stored.settings.agents.some(agent => agent.id === agentId)) throw personError('Execution agent not found', 404)
-    defaultAgentId = agentId
+  let defaultAgentId: string | null = stored.settings.defaultAgentId
+    && stored.settings.agents.some(agent => agent.id === stored.settings.defaultAgentId)
+    ? stored.settings.defaultAgentId : null
+  if (input.default_agent_id !== undefined) {
+    if (input.default_agent_id === null || input.default_agent_id === '') {
+      defaultAgentId = null
+    } else {
+      const agentId = personText(input.default_agent_id, 'default_agent_id', 100)
+      if (!stored.settings.agents.some(agent => agent.id === agentId)) throw personError('Execution agent not found', 404)
+      defaultAgentId = agentId
+    }
   }
   const { settings, reasoning_efforts } = await effectivePersonSettings(userId, { ...stored, settings: initial })
   if (input.reasoning_effort && !reasoning_efforts.includes(input.reasoning_effort as any)) throw personError('Model does not support this reasoning effort')

@@ -89,7 +89,7 @@ export function resolveThemeCustomization(
   customization: ThemeCustomization,
   isDark: boolean,
 ): ResolvedThemeCustomization {
-  const background = customization.appearance?.global.backgroundColor || (isDark ? '#1a1a1a' : '#fafafa')
+  const background = customization.appearance?.global.backgroundColor || (isDark ? '#141210' : '#f3efe7')
   const resolved: ResolvedThemeCustomization = {
     fontSize: normalizeThemeFontSize(customization.fontSize),
   }

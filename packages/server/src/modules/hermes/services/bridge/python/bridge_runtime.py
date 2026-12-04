@@ -566,6 +566,36 @@ def _load_yaml_module():
         return importlib.import_module("yaml")
 
 
+def _register_config_hooks() -> None:
+    """Studio 桥不是 gateway，启动时不会登记 config.yaml 里的 shell hook。
+
+    每个回合在当前 profile 的 HERMES_HOME 下补登记。已经挂上的钩子不会重复注册。
+    桥进程没有终端，不弹确认，只认白名单和 hooks_auto_accept。
+    """
+    try:
+        _ensure_agent_imports()
+        from agent.outbound_webhooks import register_from_config as register_outbound_webhooks
+        from agent.shell_hooks import register_from_config
+        from hermes_cli.config import load_config
+
+        cfg = load_config()
+        registered = register_from_config(cfg, accept_hooks=False)
+        register_outbound_webhooks(cfg)
+        if registered:
+            commands = ", ".join(spec.command for spec in registered)
+            print(
+                f"[hermes_bridge] 已登记当前 profile 的 shell hook {len(registered)} 个: {commands}",
+                file=sys.stderr,
+                flush=True,
+            )
+    except Exception as exc:
+        print(
+            f"[hermes_bridge] 登记 profile shell hook 失败，profile={os.environ.get('HERMES_HOME', '')}，原因: {exc}",
+            file=sys.stderr,
+            flush=True,
+        )
+
+
 def _load_cfg(profile: str | None = None) -> dict[str, Any]:
     _ensure_agent_imports()
     try:

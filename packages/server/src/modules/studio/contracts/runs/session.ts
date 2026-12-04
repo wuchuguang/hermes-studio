@@ -101,6 +101,7 @@ export interface QueuedRun {
   oneShotModel?: boolean
   commandPassthrough?: boolean
   originSocketId?: string
+  originUserId?: number
   goalContinuation?: boolean
   reasoningEffort?: string
   permissionMode?: string

@@ -15,6 +15,7 @@ type ActiveSection = 'person' | 'chat' | 'history' | 'connections' | 'agents' | 
 const props = defineProps<{
   active: ActiveSection
   primaryLabel?: string
+  hideSearch?: boolean
 }>()
 
 const emit = defineEmits<{
@@ -100,7 +101,7 @@ function openApiRelay() {
           </svg>
           <span>{{ primaryText }}</span>
         </button>
-        <button class="page-sidebar-tab page-sidebar-search" type="button" @click="openSessionSearch">
+        <button v-if="!hideSearch" class="page-sidebar-tab page-sidebar-search" type="button" @click="openSessionSearch">
           <svg
             width="15"
             height="15"

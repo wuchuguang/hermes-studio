@@ -4,7 +4,7 @@ import type { TaskPlanSnapshot } from '@/utils/task-plan'
 import { io, type Socket } from 'socket.io-client'
 import { disconnectBackgroundStatusObservers } from './background-status'
 import { onAuthInvalidated } from '../auth-invalidation'
-import { getBaseUrlValue, getApiKey } from '../client'
+import { getBaseUrlValue, socketAuth } from '../client'
 import type { ChatCodingAgentId } from '../coding-agents'
 import type { ProviderApiMode } from './provider-api-mode'
 
@@ -96,6 +96,8 @@ export interface RunEvent {
   workspace_run_change?: unknown
   /** Provider/runtime context returned by Ekko for follow-up runs. */
   context?: unknown
+  content?: string
+  fallback_to_send?: boolean
   usage?: {
     input_tokens: number
     output_tokens: number
@@ -178,6 +180,7 @@ export interface ResumeSessionPayload {
   personFlows?: import('../person').PersonFlowSnapshot
   taskPlans?: TaskPlanSnapshot[]
   session_id: string
+  profile?: string
   messages: any[]
   workspaceRunChanges?: import('./sessions').WorkspaceRunChangeSummary[]
   messageTotal?: number
@@ -263,6 +266,8 @@ const sessionEventHandlers = new Map<string, {
   onSessionSettingsUpdated?: (event: RunEvent) => void
   onRunQueued?: (event: RunEvent) => void
   onQueueInsertionUpdated?: (event: RunEvent) => void
+  onRunAppended?: (event: RunEvent) => void
+  onRunAppendFailed?: (event: RunEvent) => void
   onApprovalRequested?: (event: RunEvent) => void
   onApprovalResolved?: (event: RunEvent) => void
   onPeerUserMessage?: (event: RunEvent) => void
@@ -467,6 +472,18 @@ function globalQueueInsertionUpdatedHandler(event: RunEvent): void {
   const sid = event.session_id
   if (!sid) return
   sessionEventHandlers.get(sid)?.onQueueInsertionUpdated?.(event)
+}
+
+function globalRunAppendedHandler(event: RunEvent): void {
+  const sid = event.session_id
+  if (!sid) return
+  sessionEventHandlers.get(sid)?.onRunAppended?.(event)
+}
+
+function globalRunAppendFailedHandler(event: RunEvent): void {
+  const sid = event.session_id
+  if (!sid) return
+  sessionEventHandlers.get(sid)?.onRunAppendFailed?.(event)
 }
 
 /**
@@ -713,6 +730,8 @@ export function registerSessionHandlers(
     onSessionSettingsUpdated?: (event: RunEvent) => void
     onRunQueued?: (event: RunEvent) => void
     onQueueInsertionUpdated?: (event: RunEvent) => void
+    onRunAppended?: (event: RunEvent) => void
+    onRunAppendFailed?: (event: RunEvent) => void
     onApprovalRequested?: (event: RunEvent) => void
     onApprovalResolved?: (event: RunEvent) => void
     onPeerUserMessage?: (event: RunEvent) => void
@@ -866,7 +885,7 @@ function openChatSocket(profile: string, transport: ChatRunTransport): Socket {
   return io(endpoint.url, {
     forceNew: true,
     path: endpoint.path,
-    auth: { token: getApiKey() },
+    auth: socketAuth(),
     query: { profile },
     transports: ['websocket', 'polling'],
     reconnection: true,
@@ -987,6 +1006,8 @@ export function connectChatRun(requestedProfile?: string | null, transport: Chat
     on('run.completed', globalRunCompletedHandler)
     on('run.queued', globalRunQueuedHandler)
     on('run.queue_insertion.updated', globalQueueInsertionUpdatedHandler)
+    on('run.appended', globalRunAppendedHandler)
+    on('run.append_failed', globalRunAppendFailedHandler)
     on('approval.requested', globalApprovalRequestedHandler)
     on('approval.resolved', globalApprovalResolvedHandler)
     on('run.peer_user_message', globalPeerUserMessageHandler)
@@ -1304,6 +1325,14 @@ export function startRunViaSocket(
       onEvent(evt)
     },
     onQueueInsertionUpdated: (evt: RunEvent) => {
+      if (closed) return
+      onEvent(evt)
+    },
+    onRunAppended: (evt: RunEvent) => {
+      if (closed) return
+      onEvent(evt)
+    },
+    onRunAppendFailed: (evt: RunEvent) => {
       if (closed) return
       onEvent(evt)
     },
